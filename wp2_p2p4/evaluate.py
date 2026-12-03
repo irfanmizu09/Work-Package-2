@@ -230,12 +230,29 @@ def tune(sc, scores, budget, warn_budget, persist):
 
 
 # ------------------------------------------------------------------ run
+def slices(meta):
+    """fit / tune / test per row, and the rows whose device limits can be trusted (band_ok)."""
+    t_test = load.read("test", ["testtime"]).testtime.min()
+    sl = np.select([meta.testtime < T_TUNE, meta.testtime < t_test], ["fit", "tune"], "test")
+    return sl, meta.band_ok.to_numpy()
+
+
+def fit_trees(meta, F, sl, ok, seed):
+    """The trained detector, fitted on the fit slice: every positive, MAX_NEG negatives, no row inside a
+    real reject cluster that no injected episode explains. Same seed -> same trees (real_check.py relies
+    on it). Returns (detector, rows fitted)."""
+    fit = (sl == "fit") & ok & (meta.real_cluster.to_numpy() == 0)
+    y = meta.y.to_numpy()
+    rng = np.random.default_rng(seed)
+    neg = np.flatnonzero(fit & (y == 0))
+    keep = np.sort(np.r_[np.flatnonzero(fit & (y == 1)), rng.choice(neg, min(MAX_NEG, len(neg)), replace=False)])
+    return dt.Trained().fit(F[keep], y[keep], seed=seed), len(keep)
+
+
 def run(machines=None, seed=0, workers=8, refresh=False, persist=3, recal_at_end=False):
     t0 = time.time()
     meta, F, eps, rj, tag = build(machines, seed, workers, refresh=refresh, recal_at_end=recal_at_end)
-    t_test = load.read("test", ["testtime"]).testtime.min()
-    sl = np.select([meta.testtime < T_TUNE, meta.testtime < t_test], ["fit", "tune"], "test")
-    ok = meta.band_ok.to_numpy()
+    sl, ok = slices(meta)
     clusters = real_clusters(meta)
     print(f"\n[{tag}] {len(meta):,} feature rows, {meta.equipmentid.nunique()} machines; "
           f"{len(eps)} injected episodes; {len(clusters)} real reject clusters")
@@ -245,13 +262,9 @@ def run(machines=None, seed=0, workers=8, refresh=False, persist=3, recal_at_end
               f"episodes {int(((eps.start >= meta.testtime[k].min()) & (eps.start <= meta.testtime[k].max())).sum()):>4}  "
               f"positives {int(meta.y[k].sum()):>7,} = base rate {meta.y[k].mean():.3%}")
 
-    fit = (sl == "fit") & ok & (meta.real_cluster.to_numpy() == 0)
+    tree, n_fit = fit_trees(meta, F, sl, ok, seed)
     y = meta.y.to_numpy()
-    rng = np.random.default_rng(seed)
-    neg = np.flatnonzero(fit & (y == 0))
-    keep = np.sort(np.r_[np.flatnonzero(fit & (y == 1)), rng.choice(neg, min(MAX_NEG, len(neg)), replace=False)])
-    tree = dt.Trained().fit(F[keep], y[keep], seed=seed)
-    print(f"  trees fitted on {len(keep):,} rows ({time.time() - t0:.0f}s)", flush=True)
+    print(f"  trees fitted on {n_fit:,} rows ({time.time() - t0:.0f}s)", flush=True)
 
     sc = {s: Scorer(meta[(sl == s) & ok], eps, rj, clusters) for s in ("tune", "test")}
     Fs = {s: F[(sl == s) & ok] for s in ("tune", "test")}
