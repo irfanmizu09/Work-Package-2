@@ -64,19 +64,35 @@ def build_real(machines=None, workers=8, refresh=False):
 
 KEY = ["equipmentid", "deviceid", "fixture", "signal"]
 MIN_SPREAD_N = 200     # units a fixture needs in training for its own spread; fewer -> its machine x device's
+SPREAD_N, SPREAD_MIN = 300, 100   # recent spread: over the fixture's last SPREAD_N units (at least SPREAD_MIN)
 
 
 def _mad(x):
     return 1.4826 * float(np.median(np.abs(x - np.median(x))))
 
 
+def recent(m):
+    """Per row, from the fixture's previous SPREAD_N units (this unit excluded; NaN until SPREAD_MIN units):
+      rloc     where its units sit now: their median (% tol)
+      rspread  how widely they scatter around it: IQR / 1.349
+    A spread measured once on training goes stale: 37DPS035-01 P2 spread 32 % tol in training but its test units
+    stay within +-66 %, so it looked within 2 spreads of its limit and drew flags while rejecting 0.05 %. And a
+    spread around the learnt centre (`base`, which lags) counts any offset from it as scatter. m in time order."""
+    v = pd.Series(m.v.to_numpy(float), index=m.index)
+    g = v.groupby([m[k] for k in KEY], sort=False)
+    roll = lambda f: g.transform(lambda s: f(s.shift(1).rolling(SPREAD_N, min_periods=SPREAD_MIN))).to_numpy()
+    loc = roll(lambda r: r.median())
+    iqr = roll(lambda r: r.quantile(0.75)) - roll(lambda r: r.quantile(0.25))
+    return loc, iqr / 1.349
+
+
 class Curve:
     """Expected reject rate of a fixture from its centre and its own spread, learnt from how far units stray.
 
-    spread   each fixture's (stream's) unit-to-centre spread on the training slices: 1.4826 x MAD of v - centre.
-             Fixtures with too few units take the median spread of their machine x device x signal, then the
-             features' shared `sigma`. (The shared sigma alone misleads: on the machine pair one device's sigma
-             is 45 % tol, far wider than its units spread, so it looked near its limit when it was not.)
+    spread   the fixture's recent spread (column rspread from recent_spread) when the table has it and it is
+             known; otherwise its spread on the training slices (1.4826 x MAD of v - centre), then the median of
+             its machine x device x signal, then the features' shared `sigma`. (The shared sigma alone misleads:
+             on the machine pair one device's sigma is 45 % tol, far wider than its units spread.)
     tail     every training row gives t = side * (v - centre) / spread, side = the side the centre leans to.
              A unit is rejected when it strays past its headroom: towards the near limit (t > z_near) or past the
              far one (-t > z_far), so rate = P(t > z_near) + P(-t > z_far), P the empirical tail pooled over
@@ -88,25 +104,38 @@ class Curve:
         sp = g.agg(n="size", s=_mad)
         self.stream = sp.s[(sp.n >= MIN_SPREAD_N) & (sp.s > 0)]
         self.group = self.stream.groupby(level=["equipmentid", "deviceid", "signal"]).median()
-        s = self.spread(m)
-        t = np.where(m.base.to_numpy(float) >= 0, 1.0, -1.0) * r / s
+        c = self.centre(m)
+        t = np.where(c >= 0, 1.0, -1.0) * (m.v.to_numpy(float) - c) / self.spread(m)
         self.t = np.sort(t[np.isfinite(t)])
         self.nt = np.sort(-self.t)
+
+    @staticmethod
+    def centre(m):
+        """Where the fixture's units sit: the recent median (rloc) when known, else the learnt centre."""
+        b = m.base.to_numpy(float)
+        if "rloc" not in m:
+            return b
+        r = m.rloc.to_numpy(float)
+        return np.where(np.isfinite(r), r, b)
 
     def spread(self, m):
         idx = pd.MultiIndex.from_frame(m[KEY])
         s = self.stream.reindex(idx).to_numpy()
         g = self.group.reindex(pd.MultiIndex.from_frame(m[["equipmentid", "deviceid", "signal"]])).to_numpy()
-        return np.where(np.isfinite(s), s, np.where(np.isfinite(g), g, m.sigma.to_numpy(float)))
+        static = np.where(np.isfinite(s), s, np.where(np.isfinite(g), g, m.sigma.to_numpy(float)))
+        if "rspread" not in m:
+            return static
+        r = m.rspread.to_numpy(float)
+        return np.where(np.isfinite(r) & (r > 0), r, static)
 
     def _tail(self, s, z):
         return 1.0 - np.searchsorted(s, z, side="right") / len(s)
 
     def headroom(self, m):
-        return (100.0 - np.abs(m.base.to_numpy(float))) / self.spread(m)
+        return (100.0 - np.abs(self.centre(m))) / self.spread(m)
 
     def rate(self, m, centred=False):
-        a = 0.0 if centred else np.abs(m.base.to_numpy(float))
+        a = 0.0 if centred else np.abs(self.centre(m))
         s = self.spread(m)
         return self._tail(self.t, (100.0 - a) / s) + self._tail(self.nt, (100.0 + a) / s)
 
@@ -139,9 +168,14 @@ def flagged_rows(tm, groups, scores, level):
     return on, evs
 
 
-def run(machines=None, workers=8, refresh=False):
+def run(machines=None, workers=8, refresh=False, spread="recent"):
     t0 = time.time()
     meta, tag = build_real(machines, workers, refresh)
+    if spread == "recent":
+        meta["rloc"], meta["rspread"] = recent(meta)
+        print(f"  recent centre and spread per fixture ({time.time() - t0:.0f}s)", flush=True)
+    else:
+        tag += "_trainspread"
     sl, ok = ev.slices(meta)
     train = ((sl == "fit") | (sl == "tune")) & ok
     curve = learn_curve(meta[train])
@@ -222,5 +256,7 @@ if __name__ == "__main__":
     ap.add_argument("--machines", default="9990675,9990771,20190405", help="'' = all machines")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--refresh", action="store_true", help="replay the real data again")
+    ap.add_argument("--spread", choices=["recent", "train"], default="recent",
+                    help="fixture spread: its last SPREAD_N units (default) or once on training (the first version)")
     a = ap.parse_args()
-    run([int(m) for m in a.machines.split(",")] if a.machines else None, a.workers, a.refresh)
+    run([int(m) for m in a.machines.split(",")] if a.machines else None, a.workers, a.refresh, a.spread)
