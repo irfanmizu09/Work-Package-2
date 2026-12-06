@@ -38,7 +38,7 @@ import evaluate as ev
 import load
 import real_check as rc
 
-LEVELS = (0.005, 0.01, 0.02, 0.05)       # expected reject rate that raises a flag
+LEVELS = (0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05)   # expected reject rate that raises a flag
 PERSIST, CLEAR = 50, 200                  # rows over the level to raise / under 80 % of it to clear
 CALIB = [-np.inf, 2, 3, 4, 5, 6, 8, np.inf]
 
@@ -168,7 +168,79 @@ def flagged_rows(tm, groups, scores, level):
     return on, evs
 
 
-def run(machines=None, workers=8, refresh=False, spread="recent"):
+def score_levels(tm, st, pred, pred0, first_row=None, kinds=None):
+    """One row per LEVEL: workload and real-reject numbers of the flags on one slice."""
+    rej = tm.rej.to_numpy()
+    machines_n = tm.equipmentid.nunique()
+    days = (tm.testtime.max() - tm.testtime.min()).total_seconds() / 86400
+    rows, events = [], {}
+    for lv in LEVELS:
+        on, evs = flagged_rows(tm, st.groups, pred, lv)
+        events[lv] = (on, evs)
+        raised = int((evs["to"] == "alarm").sum())
+        row = {"level_pct": 100 * lv, "flags_raised": raised,
+               "flags_per_machine_week": round(raised / (machines_n * days / 7), 2),
+               "streams_flagged": evs.loc[evs["to"] == "alarm", dt.KEY].drop_duplicates().shape[0],
+               "units_on_flagged_pct": round(100 * on.mean(), 2),
+               "rejects_caught_pct": round(100 * rej[on].sum() / max(1, rej.sum()), 1),
+               "rej_rate_flagged_pct": round(100 * rej[on].mean(), 3) if on.any() else None,
+               "rej_rate_other_pct": round(100 * rej[~on].mean(), 3),
+               "rejects_flagged": int(rej[on].sum()),
+               "expected_if_centred": round(float(pred0[on].sum()), 1)}
+        row["avoidable"] = round(row["rejects_flagged"] - row["expected_if_centred"], 1)
+        row["avoidable_per_flag"] = round(row["avoidable"] / raised, 1) if raised else None
+        if first_row is not None and len(first_row):
+            hit = on[first_row]
+            for k in sorted(set(kinds)):
+                mk = np.asarray(kinds) == k
+                row[f"{k}_flagged_pct"] = round(100 * hit[mk].mean(), 1)
+        rows.append(row)
+    return pd.DataFrame(rows), events
+
+
+def choose_level(res, budget):
+    """The lowest level whose flags per machine per week stay within the budget (on the tune slice), as
+    evaluate.tune picks the lowest alarm threshold within a false-alarm budget. Lower level = more fixtures
+    recentred = more rejects avoided, so the budget (recentring jobs the floor can take) is the dial."""
+    ok = res[res.flags_per_machine_week <= budget]
+    return float((ok if len(ok) else res.tail(1)).level_pct.iloc[0]) / 100
+
+
+def flag_list(tm, evs, pred, pred0, curve, lim):
+    """The flags as the floor would get them: one row per flag raised, with what to correct. No serials."""
+    if not (evs["to"] == "alarm").any():
+        return pd.DataFrame()
+    centre, spread, rej = curve.centre(tm), curve.spread(tm), tm.rej.to_numpy()
+    tols = lim.set_index(["deviceid", "signal"]).tol.to_dict()
+    groups = dict(dt.key_groups(tm))
+    pos = np.empty(len(tm), np.int64)
+    for idx in groups.values():
+        pos[idx] = np.arange(len(idx))
+    out = []
+    for key, e in evs.groupby(dt.KEY, sort=False):
+        idx = groups[key]
+        rows_, tos = e.row.to_numpy(), e["to"].to_numpy()
+        for j, (r, to) in enumerate(zip(rows_, tos)):
+            if to != "alarm":
+                continue
+            end = next((rows_[i] for i in range(j + 1, len(rows_)) if tos[i] == "ok"), None)
+            a, b = pos[r] + 1, (pos[end] + 1) if end is not None else len(idx)
+            span = idx[a:b]
+            c = float(centre[r])
+            tol = tols.get((key[1], key[3]), np.nan)
+            out.append({"equipmentid": key[0], "deviceid": key[1], "fixture": key[2], "signal": key[3],
+                        "raised": tm.testtime.iat[r], "cleared": tm.testtime.iat[end] if end is not None else None,
+                        "centre_pct_tol": round(c, 1), "spread_pct_tol": round(float(spread[r]), 1),
+                        "headroom_spreads": round((100 - abs(c)) / float(spread[r]), 2),
+                        "expected_reject_pct": round(100 * float(pred[r]), 2),
+                        "expected_if_centred_pct": round(100 * float(pred0[r]), 3),
+                        "correction_pct_tol": round(-c, 1),
+                        "correction_error_units": round(-c * tol / 100, 4) if np.isfinite(tol) else None,
+                        "units_while_flagged": len(span), "real_rejects_while_flagged": int(rej[span].sum())})
+    return pd.DataFrame(out).sort_values("raised").reset_index(drop=True)
+
+
+def run(machines=None, workers=8, refresh=False, spread="recent", budget=1.5):
     t0 = time.time()
     meta, tag = build_real(machines, workers, refresh)
     if spread == "recent":
@@ -177,6 +249,13 @@ def run(machines=None, workers=8, refresh=False, spread="recent"):
     else:
         tag += "_trainspread"
     sl, ok = ev.slices(meta)
+
+    # choose the level on the tune slice, with a curve learnt on the fit slice only (the test is not looked at)
+    cfit = learn_curve(meta[(sl == "fit") & ok])
+    tu = meta[(sl == "tune") & ok].reset_index(drop=True)
+    res_tu, _ = score_levels(tu, rc.Streams(tu), cfit.rate(tu), cfit.rate(tu, centred=True))
+    level = choose_level(res_tu, budget)
+
     train = ((sl == "fit") | (sl == "tune")) & ok
     curve = learn_curve(meta[train])
     tm = meta[(sl == "test") & ok].reset_index(drop=True)
@@ -209,45 +288,41 @@ def run(machines=None, workers=8, refresh=False, spread="recent"):
         first_row.append(idx[np.searchsorted(tt[idx], np.datetime64(c.first_t))])
     first_row = np.array(first_row, dtype=np.int64)
 
-    rows = []
-    for lv in LEVELS:
-        on, evs = flagged_rows(tm, st.groups, pred, lv)
-        raised = int((evs["to"] == "alarm").sum())
-        flagged_streams = evs.loc[evs["to"] == "alarm", dt.KEY].drop_duplicates().shape[0]
-        row = {"level_pct": 100 * lv, "flags_raised": raised,
-               "flags_per_machine_week": round(raised / (machines_n * days / 7), 2),
-               "streams_flagged": flagged_streams, "units_on_flagged_pct": round(100 * on.mean(), 2),
-               "rejects_caught_pct": round(100 * rej[on].sum() / max(1, rej.sum()), 1),
-               "rej_rate_flagged_pct": round(100 * rej[on].mean(), 3) if on.any() else None,
-               "rej_rate_other_pct": round(100 * rej[~on].mean(), 3),
-               "rejects_flagged": int(rej[on].sum()),
-               "expected_if_centred": round(float(pred0[on].sum()), 1)}
-        row["avoidable"] = round(row["rejects_flagged"] - row["expected_if_centred"], 1)
-        hit = on[first_row] if len(first_row) else np.array([], bool)
-        for k in sorted(cl.kind.unique()):
-            mk = (cl.kind == k).to_numpy()
-            row[f"{k}_flagged_pct"] = round(100 * hit[mk].mean(), 1)
-        rows.append(row)
-    res = pd.DataFrame(rows)
+    res, events = score_levels(tm, st, pred, pred0, first_row, cl.kind.to_numpy())
+    res.insert(1, "chosen", np.isclose(res.level_pct, 100 * level))
     res.to_csv(os.path.join(load.OUT, f"r2_{tag}.csv"), index=False)
+    res_tu.to_csv(os.path.join(load.OUT, f"r2_tune_{tag}.csv"), index=False)
     cal.to_csv(os.path.join(load.OUT, f"r2_calib_{tag}.csv"))
+    flags = flag_list(tm, events[level][1], pred, pred0, curve, load.limits())
+    flags.to_csv(os.path.join(load.OUT, f"r2_flags_{tag}.csv"), index=False)
 
     print("\nREJECT CURVE on the test slice (learnt on fit + tune): headroom = the fixture's own spreads from "
           "its centre to the nearer limit")
     print(cal.to_string())
     print(f"\nREAL CLUSTERS in test: {cl.kind.value_counts().to_dict()}")
-    print(f"\nOFF-CENTRE FLAGS on the test slice (raise after {PERSIST} rows at or over the level, clear after "
-          f"{CLEAR} under 80 %)")
     cols = {"level_pct": "level %", "flags_per_machine_week": "flags/m/wk", "streams_flagged": "fixtures",
             "units_on_flagged_pct": "units on flagged %", "rejects_caught_pct": "rejects there %",
             "rej_rate_flagged_pct": "rej rate flagged %", "rej_rate_other_pct": "elsewhere %",
-            "rejects_flagged": "rejects", "expected_if_centred": "if centred", "avoidable": "avoidable"}
+            "rejects_flagged": "rejects", "expected_if_centred": "if centred", "avoidable": "avoidable",
+            "avoidable_per_flag": "per flag"}
+    print(f"\nLEVEL CHOSEN ON THE TUNE SLICE (curve learnt on fit only): budget {budget} flags per machine per "
+          f"week -> {100 * level:g} %")
+    print(res_tu.rename(columns=cols)[list(cols.values())].to_string(index=False))
+    print(f"\nOFF-CENTRE FLAGS on the test slice, scored once (raise after {PERSIST} rows at or over the level, "
+          f"clear after {CLEAR} under 80 %); * = chosen on tune")
     show = res.rename(columns=cols)
-    print(show[list(cols.values())].to_string(index=False))
+    show.insert(0, " ", np.where(res.chosen, "*", ""))
+    print(show[[" ", *cols.values()]].to_string(index=False))
     kc = [f"{k}_flagged_pct" for k in sorted(cl.kind.unique())]
     print("\nclusters already flagged at their first reject (%):")
     print(res[["level_pct", *kc]].rename(columns=lambda c: c.replace("_flagged_pct", "")).to_string(index=False))
-    print(f"\nsaved out/r2_{tag}.csv and out/r2_calib_{tag}.csv ({time.time() - t0:.0f}s)")
+    if len(flags):
+        print(f"\nFLAG LIST at {100 * level:g} % ({len(flags)} flags, out/r2_flags_{tag}.csv); first 8:")
+        fc = ["equipmentid", "deviceid", "fixture", "signal", "raised", "centre_pct_tol", "spread_pct_tol",
+              "expected_reject_pct", "correction_error_units", "units_while_flagged", "real_rejects_while_flagged"]
+        print(flags[fc].head(8).to_string(index=False))
+    print(f"\nsaved out/r2_{tag}.csv, r2_tune_{tag}.csv, r2_calib_{tag}.csv, r2_flags_{tag}.csv "
+          f"({time.time() - t0:.0f}s)")
     return res, cal
 
 
@@ -258,5 +333,8 @@ if __name__ == "__main__":
     ap.add_argument("--refresh", action="store_true", help="replay the real data again")
     ap.add_argument("--spread", choices=["recent", "train"], default="recent",
                     help="fixture spread: its last SPREAD_N units (default) or once on training (the first version)")
+    ap.add_argument("--budget", type=float, default=1.5,
+                    help="recentring jobs per machine per week the floor can take; the level is chosen on tune")
     a = ap.parse_args()
-    run([int(m) for m in a.machines.split(",")] if a.machines else None, a.workers, a.refresh, a.spread)
+    run([int(m) for m in a.machines.split(",")] if a.machines else None, a.workers, a.refresh, a.spread,
+        a.budget)
