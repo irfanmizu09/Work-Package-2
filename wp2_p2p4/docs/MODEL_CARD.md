@@ -1,0 +1,100 @@
+# WP2 P2/P4 early warning — model card
+
+One page on what WP2 does, the setup it is frozen at, how good it is, how to check it, and its limits.
+Every number below comes from the scripts named next to it; rerun them to reproduce.
+
+## What it does
+
+For every CFT tester fixture stream (machine, product, fixture position, signal P2 or P4) it watches the
+unit-by-unit P2/P4 **output error in % of tolerance** and raises an alert when the fixture is **drifting towards
+its limit, before the floor rule fires** (3 rejects in the last 200 units on one fixture). Each alert names the
+machine, product, fixture and signal, when the drift started, how far it has moved and how many units are left
+before the limit at the current trend.
+
+It never uses a unit's own result to warn about that unit. Every input comes from earlier units on the stream.
+
+## Frozen setup — "CUSUM OR real-reject trees", about 1.5 alerts per machine per day
+
+| part | what it is | setting |
+|---|---|---|
+| inputs | 15 streaming features per stream (`features.py`): short / medium / long departure from the fixture's own centre, trend, CUSUM, room left to the limit, units to the limit, share near the limit, recent rejects; the machine-wide move is removed | own centre warms up over 120 units; restarts after 12 h idle or a recalibration |
+| channel 1 | **CUSUM** on the departure towards the limit (no training) | threshold tuned on the tune slice at 1.0 false alarm / machine / day |
+| channel 2 | **real-reject trees** (`realtarget.py` "real"): gradient-boosted trees taught the quiet run-up to a new real reject cluster (no reject in the previous 500 units, 3+ in the next 200) | threshold tuned on the tune slice at 1.0 / machine / day |
+| alert | either channel raises (`combine.py`); 3 scores in a row over the threshold to raise, 60 quiet units to clear | pair (1.0 + 1.0) chosen on the tune slice for a total of 2.0 |
+| limits | real `DPSCFTLimits.rpt` (P2/P4 OutputTarget, OutputTol per product, 528 products) | `load.limits()`; equal to the back-solved limits on all 127 product-signals in the data |
+
+Why this setup: CUSUM's alerts are followed by the most extra real rejects but come late; the real-reject trees
+warn before the first reject far more often but point less sharply. Together they keep CUSUM's extra rejects and
+add most of the trees' early warning (table below). Over 5 seeds it is the steadiest of the settings tried.
+
+WP1's inputs (reject counts, product, machine) were tried in the trees (`wp1inputs.py`, 5 seeds) and are
+**not** used: reject counts gave no reliable gain, product and machine made it worse.
+
+## Data
+
+| | |
+|---|---|
+| source | WP1's export `data/explain` (from `data/model`): first passes only (attempt 1), 18 machines, 74 products |
+| fit | 2026-05-01 → 2026-07-02 (trees learn, nothing tuned) |
+| tune | 2026-07-02 → 2026-07-23 (all thresholds and the channel pair chosen here) |
+| test | 2026-07-23 → 2026-08-12, 20.8 days, 1.24 M readings, 107 real reject clusters of which 55 new — looked at once |
+| serials | replaced by a salted hash when loaded; never written to reports |
+
+WP1's raw export (`AI_Data_Collection.rpt`, 5.18 M rows) covers the same May → mid-August period, so there are no
+further weeks to test on until a newer export is pulled.
+
+## How good it is — test slice, mean over injection seeds 0–4 (`seeds.py`)
+
+| alerts / machine / day | detector | new real clusters warned **before the 1st reject** | extra real rejects after alerts | lift |
+|---|---|---|---|---|
+| 1.28 | CUSUM alone | 13 % (9–16) | +115 (+104 to +123) | 1.54 |
+| 1.09 | real-reject trees alone | 45 % (38–49) | +42 (+15 to +67) | 1.20 |
+| **1.64** | **CUSUM OR trees (frozen)** | **32 % (22–42)** | **+111 (+99 to +126)** | **1.38** |
+
+Ranges are the lowest to highest seed. "Lift" = real rejects in the 200 units after alerts ÷ the stream's normal
+rate; "extra" = rejects above that normal rate (`scoreboard.py`). The same setup also catches 77 % of injected
+drift episodes. For reference, WP1's per-unit risk at its 5 % level has lift 1.00 on the same board: it
+flags fixtures already rejecting.
+
+**WP1's own early-warning test** (`leadtime.py`, the 436 times the floor rule switched on, real data, alerts
+counted as alerts raised so both are compared at the same volume):
+
+| alerts / machine / day | detector | alerted before the floor rule | when first, median |
+|---|---|---|---|
+| 0.98 | WP1 (risk 3.2 %+) | 17.4 % | 2.8 h earlier |
+| 1.02 | WP2 real-reject trees | 17.2 % | 5.6 h earlier |
+| 1.43 / 1.94 | WP1 (risk 1.5 % / 0.7 %+) | 23.4 % / 27.8 % | 4.1 / 5.4 h |
+| 1.58 | **WP2 frozen setup** | 18.6 % | 6.8 h earlier |
+
+WP1 and WP2 answer different questions: WP1 "will this unit fail" (strongest once a fixture is rejecting), WP2
+"is this fixture drifting, before any reject". At about one alert a day they warn first equally often, WP2 about
+twice as early.
+
+## How to check it
+
+```
+python verify.py                     # live pipeline == offline scripts (3 machines, test slice, ~1 min)
+python verify.py --machines ""       # all machines
+python seeds.py --summary            # the table above
+python leadtime.py                   # WP1's early-warning test
+```
+
+`verify.py` feeds raw tester rows to the live pipeline (`live.Live`, what the app and server run) in chunks and
+checks, stream by stream, that the same readings reach the feature engine, all 15 features and the scores are
+equal, and the same warnings / alarms are raised and cleared as in the offline scripts. A deliberately broken
+live side fails it.
+
+## Limits — read before relying on it
+
+- **One test window.** All results rest on 3 weeks (Jul 23 – Aug 12) and 55 new clusters. Re-test on a newer
+  export before trusting the percentages to a few points.
+- **No record of real fixes.** Without recalibration / fixture-swap logs, R2's "recentre this fixture" list
+  cannot be shown to prevent rejects, and the model cannot learn what a fix looks like.
+- **Live runs one channel today.** `live.py` runs CUSUM (or the saved injected-drift trees); the frozen
+  "CUSUM OR real-reject trees" pair still has to be saved and wired into the live pipeline.
+- **Scores are not probabilities.** An alert means "drifting", not "x % chance of a reject".
+- **Output rejects only.** WP2 labels P2/P4 *output* failures; pressure / stability statuses (counted by WP1)
+  are left out on purpose.
+- **Retrain** after changes to limits, recipes or firmware, and when the real-reject rate shifts (it fell about
+  1.7× after late July); the retrain gate in sensata2026 (`sentinel/retrain.py`, R3) judges a new model on
+  real faults against CUSUM.
