@@ -48,8 +48,10 @@ LOW = {"headroom": (0.53, "room left to the limit", ""),
 
 # ------------------------------------------------------------------ detector
 def models():
-    """Saved models (alerts.py --train), newest first."""
-    return sorted(glob.glob(os.path.join(load.OUT, "model_*.joblib")), key=os.path.getmtime, reverse=True)
+    """Saved models (freeze.py: the frozen pair; alerts.py --train: injected-drift trees), the frozen pair
+    first, then newest first."""
+    ps = sorted(glob.glob(os.path.join(load.OUT, "model_*.joblib")), key=os.path.getmtime, reverse=True)
+    return sorted(ps, key=lambda p: not os.path.basename(p).startswith("model_pair_"))
 
 
 def detector(path=None):
@@ -57,6 +59,11 @@ def detector(path=None):
     exists, else the defaults."""
     if path:
         art = joblib.load(path)
+        if art.get("kind") == "pair":
+            b = art["budgets"]
+            return dt.Pair(art["model"], art["cusum"], art["trees"]), art["persist"], \
+                (f"CUSUM OR real-reject trees (frozen setup, {art['trained_on']}; CUSUM at {b['cusum']}, trees at "
+                 f"{b['trees']}, total {art['budget']} alerts / machine / day)")
         return dt.Trained(art["model"], **art["thresholds"]), art["persist"], \
             f"trained trees ({art['trained_on']}, budget {art['budget']} false alarms / machine / day)"
     th = {"warn": 6.0, "alarm": 10.0}
@@ -119,7 +126,8 @@ class Live:
         self.det, self.persist = det, persist
         self.lim = load.limits() if lim is None else lim
         self.fe = fx.FeatureEngine()
-        self.tr = dt.AlarmTracker(det.thresholds.get("warn"), det.thresholds["alarm"], persist)
+        self.pair = getattr(det, "kind", "") == "pair"
+        self.tr = dt.PairTracker(det, persist) if self.pair else             dt.AlarmTracker(det.thresholds.get("warn"), det.thresholds["alarm"], persist)
         self.report_from = pd.Timestamp(report_from) if report_from is not None else None
         self.group_min, self.keep_units = group_min, keep_units
         self.hist = {}                # stream key -> recent units (time, serial, v, output, error, status)
@@ -326,7 +334,8 @@ class Live:
         units = [u for u in self.hist[key] if onset is None or u[0] >= onset.value]
         a = {"level": ch[1], "raised": t, "equipmentid": key[0], "deviceid": key[1], "fixture": key[2],
              "signal": key[3], "drift_start": onset, "shift_pct": shift, "level_pct": level, "machine_move": mm,
-             "sigma": sigma, "units_to_limit": eta, "score": float(sc), "band_ok": bo, "features": F,
+             "sigma": sigma, "units_to_limit": eta, "score": self._score(sc), "band_ok": bo, "features": F,
+             "channels": self.tr.channels(key) if self.pair else [getattr(self.det, "kind", "")],
              "units": units, "cleared": None, "why": why(F), "peers": npeer}
         if quiet:
             if ch[1] in ("warning", "alarm"):
@@ -338,6 +347,11 @@ class Live:
         self.open[key] = len(self.alerts)
         self.alerts.append(a)
         return {"type": "alert", "time": t, "key": key, "alert": a, "escalated": ch[0] == "warning"}
+
+    def _score(self, sc):
+        """One number per reading: the detector's score, or for the pair the either score (each channel over its
+        own alarm threshold; >= 1 = at least one channel at alarm level)."""
+        return float(self.det.either(sc)[0]) if self.pair else float(sc)
 
     def _group(self, key, ti):
         """Machine-wide note: group_min or more fixtures of one machine, device and signal in alert."""
@@ -362,16 +376,17 @@ class Live:
             rows.append({"equipmentid": key[0], "deviceid": key[1], "fixture": key[2], "signal": key[3].upper(),
                          "level": self.tr.level(key), "since": a["raised"], "level_pct": round(ex[1], 1),
                          "shift_pct": round(ex[5], 1), "units_to_limit": None if ex[2] is None else round(ex[2]),
-                         "score": round(float(sc), 3)})
+                         "score": round(self._score(sc), 3),
+                         "channels": ", ".join(self.tr.channels(key)) if self.pair else ""})
         return pd.DataFrame(rows)
 
     def alert_table(self, serials=False):
         cols = ["raised", "level", "equipmentid", "deviceid", "fixture", "signal", "drift_start", "shift_pct",
                 "level_pct", "units_to_limit", "score", "band_ok", "cleared"]
-        rows = [{**{c: a[c] for c in cols}, "cleared_by": a.get("cleared_reason") or ("back to normal" if a["cleared"] is not None else ""),
+        rows = [{**{c: a[c] for c in cols}, "raised_by": ", ".join(a.get("channels") or []), "cleared_by": a.get("cleared_reason") or ("back to normal" if a["cleared"] is not None else ""),
                  "units_since_start": len(a["units"]), "why": "; ".join(w[0] for w in a["why"])}
                 for a in self.alerts if not a.get("hidden")]
-        t = pd.DataFrame(rows, columns=cols + ["cleared_by", "units_since_start", "why"])
+        t = pd.DataFrame(rows, columns=cols + ["raised_by", "cleared_by", "units_since_start", "why"])
         for c in ("shift_pct", "level_pct", "units_to_limit", "score"):
             t[c] = pd.to_numeric(t[c]).round(3 if c == "score" else 1)
         t["signal"] = t.signal.str.upper()
@@ -405,7 +420,8 @@ def message(a):
               "Not heading out at the moment (no units-to-limit)."),
              f"Drift began around {a['drift_start']:%d %b %H:%M}; {len(a['units'])} units tested on this fixture since."
              if a["drift_start"] is not None else f"{len(a['units'])} recent units on this fixture.",
-             f"Model score {a['score']:.3f}."]
+             (f"Raised by: {' and '.join(a['channels'])}; score {a['score']:.2f} (1 = alarm threshold)."
+              if a.get("channels") and a["channels"][0] in ("cusum", "trees") else f"Model score {a['score']:.3f}.")]
     if not a["band_ok"]:
         lines.append("Note: this device's limit differs from the limits table in this period (step b).")
     return title, lines

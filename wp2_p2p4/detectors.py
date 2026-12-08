@@ -8,6 +8,8 @@ streaming features (features.py) and return one score per feature row.
               limit. No training; two thresholds.
   trained     gradient-boosted trees (scikit-learn HistGradientBoosting) on the 15 features, trained
               on rows labelled by injected drift episodes.
+  pair        the frozen WP2 setup (combine.py, docs/MODEL_CARD.md): CUSUM and the real-reject trees side by
+              side, each with its own thresholds and tracker; a stream is in alert when either channel is.
 The alarm tracker turns scores into warning / alarm / clear events with persistence, so one noisy
 unit cannot raise an alarm and a score hovering at a threshold cannot flap.
 The reference's z-rule (its replay demo's stand-in) is not ported: it is not a floor practice here.
@@ -95,6 +97,57 @@ class AlarmTracker:
         elif s["lo"] >= self.clear_n and prev != "ok":
             s["level"] = "ok"
         return None if s["level"] == prev else (prev, s["level"])
+
+
+class Pair:
+    """CUSUM OR the real-reject trees. scores(F) -> (n, 2): column 0 CUSUM, column 1 trees. Each channel keeps
+    its own warning / alarm thresholds; PairTracker runs one AlarmTracker per channel, exactly as combine.py
+    unions the two channels' events offline. either(S) = max of each score over its own alarm threshold
+    (>= 1: at least one channel is at its alarm level), the one number shown per alert."""
+    kind, needs_training = "pair", True
+    names = ("cusum", "trees")
+
+    def __init__(self, model, cusum_thr, trees_thr):
+        self.channels = (Cusum(**cusum_thr), Trained(model, **trees_thr))
+        self.thresholds = {"warn": None, "alarm": 1.0}            # on the either score
+
+    def scores(self, F):
+        return np.c_[self.channels[0].scores(F), self.channels[1].scores(F)]
+
+    def either(self, S):
+        S = np.atleast_2d(S)
+        return np.max(S / np.array([c.thresholds["alarm"] for c in self.channels]), axis=1)
+
+
+class PairTracker:
+    """One AlarmTracker per Pair channel. The stream's level is the higher of the two (ok < warning < alarm);
+    update returns (previous, new) when that combined level changes."""
+    RANK = {"ok": 0, "warning": 1, "alarm": 2}
+
+    def __init__(self, det, persist=3, clear_n=60):
+        self.det = det
+        self.tr = [AlarmTracker(c.thresholds.get("warn"), c.thresholds["alarm"], persist, clear_n)
+                   for c in det.channels]
+        self.st = {}
+
+    def reset(self, key):
+        for t in self.tr:
+            t.reset(key)
+        self.st.pop(key, None)
+
+    def level(self, key):
+        return max((t.level(key) for t in self.tr), key=self.RANK.get)
+
+    def channels(self, key):
+        """Names of the channels in alert on this stream now."""
+        return [n for n, t in zip(self.det.names, self.tr) if t.level(key) != "ok"]
+
+    def update(self, key, score):
+        for t, x in zip(self.tr, score):
+            t.update(key, x)
+        prev, new = self.st.get(key, "ok"), self.level(key)
+        self.st[key] = new
+        return None if new == prev else (prev, new)
 
 
 def alarm_events(meta, scores, thresholds, persist=3, clear_n=60, resets=None, reset_times=None):
@@ -195,4 +248,4 @@ def alarm_events_fast(meta, scores, thresholds, persist=3, clear_n=60, groups=No
 
 
 def make(kind, **kw):
-    return {"count-rule": CountRule, "cusum": Cusum, "trained": Trained}[kind](**kw)
+    return {"count-rule": CountRule, "cusum": Cusum, "trained": Trained, "pair": Pair}[kind](**kw)

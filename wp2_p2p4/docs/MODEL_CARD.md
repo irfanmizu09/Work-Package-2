@@ -83,6 +83,8 @@ twice as early.
 ```
 python verify.py                     # live pipeline == offline scripts (3 machines, test slice, ~1 min)
 python verify.py --machines ""       # all machines
+python freeze.py                     # save the frozen pair -> out/model_pair_all_s0.joblib
+python verify.py --model out/model_pair_all_s0.joblib   # the same check for the frozen pair
 python seeds.py --summary            # the table above
 python leadtime.py                   # WP1's early-warning test
 ```
@@ -90,7 +92,11 @@ python leadtime.py                   # WP1's early-warning test
 `verify.py` feeds raw tester rows to the live pipeline (`live.Live`, what the app and server run) in chunks and
 checks, stream by stream, that the same readings reach the feature engine, all 15 features and the scores are
 equal, and the same warnings / alarms are raised and cleared as in the offline scripts. A deliberately broken
-live side fails it.
+live side fails it. For the pair it checks each channel's warnings / alarms, and that the app's alert list holds
+exactly the raises of "either channel".
+
+The live app (`app.py`) lists the frozen pair first. Each alert says which channel raised it ("Raised by: cusum,
+trees") and a score where 1 = that channel's alarm threshold.
 
 ## Limits — read before relying on it
 
@@ -98,8 +104,6 @@ live side fails it.
   export before trusting the percentages to a few points.
 - **No record of real fixes.** Without recalibration / fixture-swap logs, R2's "recentre this fixture" list
   cannot be shown to prevent rejects, and the model cannot learn what a fix looks like.
-- **Live runs one channel today.** `live.py` runs CUSUM (or the saved injected-drift trees); the frozen
-  "CUSUM OR real-reject trees" pair still has to be saved and wired into the live pipeline.
 - **Scores are not probabilities.** An alert means "drifting", not "x % chance of a reject".
 - **Output rejects only.** WP2 labels P2/P4 *output* failures; pressure / stability statuses (counted by WP1)
   are left out on purpose.

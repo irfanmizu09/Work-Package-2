@@ -53,7 +53,8 @@ with st.sidebar:
     st.header("Detector")
     paths = live.models()
     names = [os.path.basename(p) for p in paths] + ["CUSUM (no training)"]
-    pick = st.selectbox("Model", names, help="Train one with: python alerts.py --train")
+    pick = st.selectbox("Model", names, help="model_pair_*: the frozen WP2 setup (python freeze.py); "
+                                             "model_all_*: injected-drift trees (python alerts.py --train)")
     det_path = paths[names.index(pick)] if pick in names[:-1] else None
     warm_days = st.number_input("Warm-up days (scored, alerts hidden)", 0, 14, 2,
                                 help="Each fixture needs ~120 units to learn its normal before it can alert")
@@ -74,10 +75,17 @@ raw = raw.assign(_t=pd.to_datetime(raw.testtime, errors="coerce")).sort_values("
 t_first, t_last = raw._t.min(), raw._t.max()
 report_from = t_first.normalize() + pd.Timedelta(days=int(warm_days))
 det, persist, det_desc = live.detector(det_path)
-th = det.thresholds
+is_pair = getattr(det, "kind", "") == "pair"
+
+
+def _th(name, c):
+    w, a = c.thresholds.get("warn"), c.thresholds["alarm"]
+    return f"{name + ': ' if name else ''}" + (f"warning ≥ {w:.3g}, " if w is not None else "") + f"alarm ≥ {a:.3g}"
+
+
+th_txt = "; ".join(_th(n, c) for n, c in (zip(det.names, det.channels) if is_pair else [("", det)]))
 st.caption(f"{len(raw):,} rows · {t_first:%d %b %Y %H:%M} → {t_last:%d %b %Y %H:%M} · detector: {det_desc} · "
-           f"warning ≥ {th['warn']:.3g}, alarm ≥ {th['alarm']:.3g} for {persist} readings in a row · "
-           f"alerts shown from {report_from:%d %b %H:%M}")
+           f"{th_txt} · for {persist} readings in a row · alerts shown from {report_from:%d %b %H:%M}")
 
 
 def new_engine():

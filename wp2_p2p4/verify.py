@@ -8,12 +8,14 @@ server would get them. The same window goes through the offline path: load.load 
   1 readings  the same units reach the feature engine, in the same order
   2 features  all 15 features equal (to 1e-9)
   3 scores    the detector's score equal
-  4 alarms    the same warnings / alarms raised and cleared, at the same unit
+  4 alarms    the same warnings / alarms raised and cleared, at the same unit (for the pair: each channel)
+  5 app list  the app's alert list holds exactly the raises its tracker made (for the pair: either channel)
 Any difference is listed (first few per check) and the exit code is 1.
 
     python verify.py                                    # test split, 3 machines, CUSUM as live uses it
     python verify.py --machines "" --chunk 2000         # all machines
     python verify.py --model out/model_<tag>.joblib     # the saved trees instead of CUSUM
+    python verify.py --model out/model_pair_all_s0.joblib   # the frozen CUSUM OR trees pair (freeze.py)
 """
 import argparse
 import sys
@@ -63,16 +65,31 @@ def run_live(raw, det, persist, chunk):
     return lv
 
 
-def live_tracker_events(lv, det, persist):
-    """Alarm transitions as the live AlarmTracker made them: replay the live features through the live detector
-    and tracker, stream by stream (the tracker keeps state per stream only, so this is the same sequence)."""
+def channel_thresholds(det):
+    """[(name, thresholds)] per channel: the pair's two, or the single detector's own."""
+    if getattr(det, "kind", "") == "pair":
+        return [(n, c.thresholds) for n, c in zip(det.names, det.channels)]
+    return [(getattr(det, "kind", "detector"), det.thresholds)]
+
+
+def live_tracker_events(lv, det, persist, channel=None):
+    """Alarm transitions as the live tracker made them: replay the live features through the live detector
+    and tracker, stream by stream (the tracker keeps state per stream only, so this is the same sequence).
+    For the pair: channel=i gives that channel's own tracker, channel=None the combined PairTracker the app uses."""
+    pair = getattr(det, "kind", "") == "pair"
     out = []
     for key, rows in lv.fe.seen.items():
-        tr = dt.AlarmTracker(det.thresholds.get("warn"), det.thresholds["alarm"], persist)
+        if pair and channel is None:
+            tr = dt.PairTracker(det, persist)
+        else:
+            th = channel_thresholds(det)[channel or 0][1]
+            tr = dt.AlarmTracker(th.get("warn"), th["alarm"], persist)
         fr = [(t, f) for t, _, f in rows if f is not None]
         if not fr:
             continue
         sc = det.scores(np.vstack([f for _, f in fr]))
+        if pair and channel is not None:
+            sc = sc[:, channel]
         for (t, _), s in zip(fr, sc):
             ch = tr.update(key, s)
             if ch:
@@ -96,9 +113,12 @@ def run(split="test", machines=(9990675, 9990771, 20190405), start=None, end=Non
     d = load.load(split, machines, start, end)
     meta, F = fx.replay(d)
     s_off = det.scores(F)
-    ev_off = dt.alarm_events_fast(meta, s_off, det.thresholds, persist)
-    print(f"  offline: {len(d):,} first passes, {len(meta):,} feature rows, {len(ev_off):,} alarm events "
-          f"({time.time() - t0:.0f}s)", flush=True)
+    chans = channel_thresholds(det)
+    pair = len(chans) > 1
+    ev_off = [dt.alarm_events_fast(meta, s_off[:, i] if pair else s_off, th, persist)
+              for i, (_, th) in enumerate(chans)]
+    print(f"  offline: {len(d):,} first passes, {len(meta):,} feature rows, "
+          f"{' + '.join(f'{len(e):,}' for e in ev_off)} alarm events ({time.time() - t0:.0f}s)", flush=True)
 
     fails = {}
     # 1 + 2 + 3: per stream, readings, features and scores in order
@@ -129,23 +149,26 @@ def run(split="test", machines=(9990675, 9990771, 20190405), start=None, end=Non
     fails["2 features equal"] = bad_f
     fails["3 scores equal"] = bad_s
 
-    # 4: alarm transitions, live tracker vs offline tracker
-    live_ev = sorted(live_tracker_events(lv, det, persist), key=str)
-    off_ev = sorted(((int(r.equipmentid), str(r.deviceid), int(r.fixture), r.signal),
-                     int(pd.Timestamp(r.testtime).value), r.to) for r in ev_off.itertuples())
-    off_ev = sorted(((k, t, to) for k, t, to in off_ev), key=str)
-    s_l, s_o = set(live_ev), set(off_ev)
-    fails["4 the same warnings / alarms raised and cleared"] = (
-        [f"only live: {k} {pd.Timestamp(t)} -> {to}" for k, t, to in sorted(s_l - s_o, key=str)] +
-        [f"only offline: {k} {pd.Timestamp(t)} -> {to}" for k, t, to in sorted(s_o - s_l, key=str)])
-    # and the live app's own alert list agrees with its tracker
-    app_raised = sorted((((a["equipmentid"], a["deviceid"], a["fixture"], a["signal"]), a["raised"].value, a["level"])
-                         for a in lv.alerts), key=str)
-    trk_raised = sorted(((k, t, to) for k, t, to in live_ev if to != "ok"), key=str)
-    first = lambda xs: [(k, t) for k, t, _ in xs]
-    if first(app_raised) != first(trk_raised):
-        fails["4 the same warnings / alarms raised and cleared"].append(
-            f"live alert list has {len(app_raised)} raises, its tracker {len(trk_raised)}")
+    # 4: alarm transitions, live tracker vs offline tracker, each channel
+    bad4, n_tr = [], 0
+    for i, (name, _) in enumerate(chans):
+        s_l = set(live_tracker_events(lv, det, persist, channel=i if pair else None))
+        s_o = {((int(r.equipmentid), str(r.deviceid), int(r.fixture), r.signal),
+                int(pd.Timestamp(r.testtime).value), r.to) for r in ev_off[i].itertuples()}
+        n_tr += len(s_o)
+        tag = f"[{name}] " if pair else ""
+        bad4 += ([f"{tag}only live: {k} {pd.Timestamp(t)} -> {to}" for k, t, to in sorted(s_l - s_o, key=str)] +
+                 [f"{tag}only offline: {k} {pd.Timestamp(t)} -> {to}" for k, t, to in sorted(s_o - s_l, key=str)])
+    fails["4 the same warnings / alarms raised and cleared" + (" (each channel)" if pair else "")] = bad4
+
+    # 5: the live app's own alert list agrees with its (combined) tracker
+    app_raised = sorted(((a["equipmentid"], a["deviceid"], a["fixture"], a["signal"]), a["raised"].value)
+                        for a in lv.alerts)
+    trk_raised = sorted((k, t) for k, t, to in live_tracker_events(lv, det, persist) if to != "ok")
+    fails["5 the app's alert list matches" + (" (either channel)" if pair else "")] = (
+        [] if app_raised == trk_raised else
+        [f"live alert list has {len(app_raised)} raises, its tracker {len(trk_raised)}"])
+    s_o = range(n_tr)
 
     print(f"\n  compared {n_cmp:,} feature rows on {len(off):,} streams, {len(s_o):,} alarm transitions")
     ok = True
