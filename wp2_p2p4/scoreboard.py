@@ -22,6 +22,11 @@ Detectors (thresholds never set on the test slice):
   cusum, trained  WP2, at the thresholds evaluate.py tuned per false-alarm budget (out/eval_<tag>.json)
   chronic         a deliberately dumb baseline: the stream's real reject rate over its previous CHRONIC_N
                   units, tuned on the tune slice like WP2. It knows nothing but "this fixture rejects a lot"
+  r2 fixture      R2's fixture offset flag (offset.py): the fixture sits off its siblings enough to add rejects;
+                  action: recentre it. Level chosen on the tune slice as offset.py does, curve from fit + tune
+  r2 lot          R2's lot offset flag: the whole tester x device x signal sits off-centre; action: ONE notice.
+                  A notice counts once in actions, and covers every fixture of the group from its time on
+  wp2 system      CUSUM (budget 0.5) + R2 fixture + R2 lot together: what WP2 would put on the floor
   wp1             WP1's cft_failure_v1 per-unit risk (raw score) at its own shipped alert levels (spec.json
                   "thresholds", set on WP1's own validation data), through the same alarm tracker as WP2,
                   persist 3. Read straight from the zip, so its serial numbers never touch this repo
@@ -32,6 +37,7 @@ Writes out/fair_<tag>.csv (no serial numbers).
 
     python scoreboard.py                         # all machines, WP1 from Downloads\\models.zip
     python scoreboard.py --wp1 ""                # without WP1
+    python scoreboard.py --no-r2                 # without R2 (it needs the real replay, out/feat_<tag>_real)
 """
 import argparse
 import io
@@ -46,6 +52,7 @@ import pandas as pd
 import detectors as dt
 import evaluate as ev
 import load
+import offset as r2
 import real_check as rc
 
 HORIZON = rc.HORIZON          # units after an alarm it is credited with
@@ -56,6 +63,8 @@ WP1_ZIP = os.path.join(os.path.expanduser("~"), "Downloads", "models.zip")
 WP1_MEMBER = "models/cft_failure_v1/evaluation/test_predictions.parquet"
 WP1_SPEC = "models/cft_failure_v1/spec.json"
 WP1_RATES = (0.001, 0.005, 0.01, 0.05)
+R2_BUDGET = {"fixture": 1.0, "lot": 0.5}      # flags per machine per week, as offset.run's defaults
+SYSTEM_CUSUM = 0.5                           # the CUSUM budget in the "wp2 system" row
 
 
 # ------------------------------------------------------------------ detectors from outside WP2
@@ -80,6 +89,52 @@ def wp1(tm, path):
                                  how="left").raw.to_numpy(dtype=float)
     levels = {t["alert_rate"]: t["raw"] for t in spec["thresholds"] if t["alert_rate"] in WP1_RATES}
     return raw, levels
+
+
+def r2_scores(machines):
+    """R2 on the real (un-injected) replay, exactly as offset.run: levels chosen on the tune slice with a curve
+    learnt on fit, test scores from a curve learnt on fit + tune. -> (table unit_key, signal, fixture_s, lot_s
+    for the test slice, {kind: level}). Cached in out/r2_scores_<tag>.parquet / .json (salted keys, no serials)."""
+    meta, tag = r2.build_real(machines)
+    fp = os.path.join(load.OUT, f"r2_scores_{tag}")
+    if os.path.exists(fp + ".parquet") and os.path.exists(fp + ".json"):
+        with open(fp + ".json") as f:
+            return pd.read_parquet(fp + ".parquet"), json.load(f)
+    meta["rloc"], meta["rspread"], meta["gloc"] = r2.recent(meta)
+    sl, ok = ev.slices(meta)
+    cfit = r2.learn_curve(meta[(sl == "fit") & ok])
+    tu = meta[(sl == "tune") & ok].reset_index(drop=True)
+    level = {k: r2.choose_level(r2.evaluate_kind(k, tu, cfit)[0], b) for k, b in R2_BUDGET.items()}
+    curve = r2.learn_curve(meta[((sl == "fit") | (sl == "tune")) & ok])
+    tmr = meta[(sl == "test") & ok].reset_index(drop=True)
+    fx, _, lot, _ = r2.scores(curve, tmr)
+    out = pd.DataFrame({"unit_key": tmr.unit_key.to_numpy(), "signal": tmr.signal.to_numpy(),
+                        "fixture_s": fx, "lot_s": lot})
+    out.to_parquet(fp + ".parquet")
+    with open(fp + ".json", "w") as f:
+        json.dump(level, f)
+    return out, level
+
+
+def expand_lot(lev, tm, st):
+    """Lot raises (one per tester x device x signal) -> one alarm on every fixture stream of that group, at the
+    stream's first unit from the notice on: the notice is about all of them."""
+    a = lev[lev["to"] == "alarm"]
+    t = tm.testtime.to_numpy()
+    by = {}
+    for g, (key, _) in enumerate(st.groups):
+        by.setdefault((key[0], key[1], key[3]), []).append(g)
+    rows = []
+    for e in a.itertuples():
+        for g in by.get((e.equipmentid, e.deviceid, e.signal), ()):
+            idx = st.idx[g]
+            p = int(np.searchsorted(t[idx], np.datetime64(e.testtime)))
+            if p < len(idx):
+                k = st.groups[g][0]
+                rows.append({"testtime": t[idx[p]], "equipmentid": k[0], "deviceid": k[1], "fixture": k[2],
+                             "signal": k[3], "from": "ok", "to": "alarm", "row": int(idx[p])})
+    cols = ["testtime", *dt.KEY, "from", "to", "row"]
+    return pd.DataFrame(rows, columns=cols).sort_values("testtime", kind="stable").reset_index(drop=True)
 
 
 # ------------------------------------------------------------------ scoring
@@ -167,13 +222,14 @@ def with_ranges(x, rng, keys=("lift", "excess", "new_det", "new_pre", "new_avoid
     point = numbers(x)
     boot = pd.DataFrame([numbers(x.iloc[rng.integers(0, len(x), len(x))]) for _ in range(N_BOOT)])
     for k in keys:
-        lo, hi = np.nanpercentile(boot[k], [5, 95])
+        b = boot[k].dropna()
+        lo, hi = np.percentile(b, [5, 95]) if len(b) else (np.nan, np.nan)
         point[f"{k}_lo"], point[f"{k}_hi"] = lo, hi
     return point
 
 
 # ------------------------------------------------------------------ run
-def run(machines=None, seed=0, wp1_zip=WP1_ZIP):
+def run(machines=None, seed=0, wp1_zip=WP1_ZIP, with_r2=True):
     t0 = time.time()
     meta, F, eps, rj, tag = ev.build(machines, seed)
     sl, ok = ev.slices(meta)
@@ -194,32 +250,54 @@ def run(machines=None, seed=0, wp1_zip=WP1_ZIP):
           f"{NEW_PRIOR} units); kinds {cl.kind.value_counts().to_dict()} ({time.time() - t0:.0f}s)", flush=True)
     print(f"  new clusters by kind: {cl[board.new].kind.value_counts().to_dict()}", flush=True)
 
-    settings = []                                                        # (detector, setting, scores, thresholds, persist)
+    settings = []                                                    # (detector, setting, events, actions)
+    raises = lambda e: int((e["to"] == "alarm").sum())
+    add = lambda name, setting, e, n=None: settings.append((name, setting, e, raises(e) if n is None else n))
     for name, det, curve in dets:
         s = det.scores(Ft)
         for b, th in curve:
-            settings.append((name, "-" if b is None else f"budget {b}", s, th, 1 if name == "count-rule" else 3))
+            add(name, "-" if b is None else f"budget {b}", sc.events(s, th, 1 if name == "count-rule" else 3))
     sc_tu = ev.Scorer(meta[tu].reset_index(drop=True), eps, rj, clusters)
     for b in ev.BUDGETS:
         th = ev.tune(sc_tu, chron_all[tu], b, 10 * b, 3)
-        settings.append(("chronic", f"budget {b}", chron, th, 3))
+        add("chronic", f"budget {b}", sc.events(chron, th, 3))
+    if with_r2:
+        r2s, lvl = r2_scores(machines)
+        x = tm[["unit_key", "signal"]].merge(r2s.drop_duplicates(["unit_key", "signal"]), how="left",
+                                             on=["unit_key", "signal"])
+        print(f"  R2 scores found for {x.fixture_s.notna().mean():.1%} of test rows; levels chosen on tune {lvl}",
+              flush=True)
+        fx_s, lot_s = x.fixture_s.fillna(0).to_numpy(), x.lot_s.fillna(0).to_numpy()
+        fev = dt.alarm_events_fast(tm, fx_s, {"warn": None, "alarm": lvl["fixture"]}, r2.PERSIST, r2.CLEAR,
+                                   groups=sc.groups)
+        lf = r2.lot_frame(tm)
+        lev = dt.alarm_events_fast(lf, lot_s, {"warn": None, "alarm": lvl["lot"]}, r2.PERSIST, r2.CLEAR,
+                                   groups=dt.key_groups(lf))
+        lexp = expand_lot(lev, tm, st)
+        add("r2 fixture", f"level {100 * lvl['fixture']:g}%", fev)
+        add("r2 lot", f"level {100 * lvl['lot']:g}%", lexp, raises(lev))
+        cs = next(det for n_, det, _ in dets if n_ == "cusum").scores(Ft)
+        cth = next(th for n_, _, c in dets if n_ == "cusum" for b, th in c if b == SYSTEM_CUSUM)
+        cev = sc.events(cs, cth, 3)
+        both = pd.concat([cev, fev, lexp], ignore_index=True).sort_values("testtime", kind="stable")
+        add("wp2 system", f"cusum {SYSTEM_CUSUM} + r2", both.reset_index(drop=True),
+            raises(cev) + raises(fev) + raises(lev))
     if wp1_zip:
         raw, levels = wp1(tm, wp1_zip)
         print(f"  WP1 risk found for {np.isfinite(raw).mean():.1%} of test rows; shipped levels {levels}", flush=True)
         raw = np.nan_to_num(raw, nan=-1.0)
         for rate, th in sorted(levels.items()):
-            settings.append(("wp1", f"level {100 * rate:g}%", raw, {"warn": None, "alarm": th}, 3))
+            add("wp1", f"level {100 * rate:g}%", sc.events(raw, {"warn": None, "alarm": th}, 3))
 
     rng = np.random.default_rng(seed)
     rows = []
-    for name, setting, s, th, persist in settings:
-        evs = sc.events(s, th, persist)
+    for name, setting, evs, n_act in settings:
         x, sco = board.counts(evs)
         n = with_ranges(x, rng)
-        rows.append({"detector": name, "setting": setting, "persist": persist,
+        rows.append({"detector": name, "setting": setting, "actions_mweek": round(7 * n_act / md, 2),
                      "alarms_mday": round(x.alarms.sum() / md, 3), "false_alarms_mday": sco["false_alarms_mday"],
                      "injected_detected_pct": sco.get("all_detected_pct"), **n})
-        print(f"  {name:<10} {setting:<12} alarms/m/day {rows[-1]['alarms_mday']:<6} lift {n['lift']:.2f} "
+        print(f"  {name:<10} {setting:<12} actions/m/wk {rows[-1]['actions_mweek']:<5} alarms/m/day {rows[-1]['alarms_mday']:<6} lift {n['lift']:.2f} "
               f"excess {n['excess']:+.0f}  new clusters caught {n['new_det']:.0f}% (before 1st {n['new_pre']:.0f}%)"
               f"  ({time.time() - t0:.0f}s)", flush=True)
     out = pd.DataFrame(rows)
@@ -232,7 +310,8 @@ def run(machines=None, seed=0, wp1_zip=WP1_ZIP):
 def show(out, cl, board):
     r = lambda k, f="{:.0f}": out.apply(lambda q: f"{f.format(q[k])} [{f.format(q[k + '_lo'])}-{f.format(q[k + '_hi'])}]"
                                         if q[k] == q[k] else "-", axis=1)
-    t = pd.DataFrame({"detector": out.detector, "setting": out.setting, "alarms/m/day": out.alarms_mday,
+    t = pd.DataFrame({"detector": out.detector, "setting": out.setting, "actions/m/wk": out.actions_mweek,
+                      "alarms/m/day": out.alarms_mday,
                       "units covered %": out.covered_pct.round(2),
                       "lift": r("lift", "{:.2f}"), "excess rejects": r("excess", "{:+.0f}"),
                       f"new caught % (n={int(board.new.sum())})": r("new_det"),
@@ -249,5 +328,6 @@ if __name__ == "__main__":
     ap.add_argument("--machines", default="", help="comma list; '' = all machines")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--wp1", default=WP1_ZIP, help="WP1 models.zip; '' = leave WP1 out")
+    ap.add_argument("--no-r2", action="store_true", help="leave R2's offset flags out")
     a = ap.parse_args()
-    run([int(m) for m in a.machines.split(",")] if a.machines else None, a.seed, a.wp1)
+    run([int(m) for m in a.machines.split(",")] if a.machines else None, a.seed, a.wp1, not a.no_r2)
