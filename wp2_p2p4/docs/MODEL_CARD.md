@@ -84,6 +84,7 @@ twice as early.
 python verify.py                     # live pipeline == offline scripts (3 machines, test slice, ~1 min)
 python verify.py --machines ""       # all machines
 python freeze.py                     # save the frozen pair -> out/model_pair_all_s0.joblib
+python risk.py                       # risk curves + error-type test -> out/risk_all_s0.joblib
 python verify.py --model out/model_pair_all_s0.joblib   # the same check for the frozen pair
 python seeds.py --summary            # the table above
 python leadtime.py                   # WP1's early-warning test
@@ -93,10 +94,30 @@ python leadtime.py                   # WP1's early-warning test
 checks, stream by stream, that the same readings reach the feature engine, all 15 features and the scores are
 equal, and the same warnings / alarms are raised and cleared as in the offline scripts. A deliberately broken
 live side fails it. For the pair it checks each channel's warnings / alarms, and that the app's alert list holds
-exactly the raises of "either channel".
+exactly the raises of "either channel". Check 6: each alert's reject mix and risk equal the offline numbers.
 
 The live app (`app.py`) lists the frozen pair first. Each alert says which channel raised it ("Raised by: cusum,
 trees") and a score where 1 = that channel's alarm threshold.
+
+## Context on each alert (`risk.py`)
+
+Each alert also carries two things, both checked on the test slice before they were shown:
+
+- **The fixture's recent failures**: how many of its last 500 first passes failed, and with what (P2 output, P4
+  output, leak, pressure, ATMOS, serial code / grading, other). When more than half are leak / pressure, the alert
+  says to check seals and pneumatics before recentring. Only about 11 % of the failures that follow on a fixture
+  are P2/P4 output; leaks are about a third.
+- **Reject-cluster risk band** (pair only): the trees' score made into the chance of >= 3 output rejects on this
+  stream in the next 200 units (isotonic on the tune slice, one curve for quiet streams and one for streams
+  already rejecting, as WP1's calibration). Shown as a band, **low** or **raised** (>= 5 %), not as a promise:
+  on the test weeks the percentages ran about 2x low (said 1.8 %, saw 4.0 %; said 10.9 %, saw 17 %), and no unit
+  went above about 20 %. At the pair's 1,569 test alerts: raised band 164 alerts, 7.9 % followed by a cluster;
+  low band 1,405 alerts, 0.8 %. Brier 0.0187 against 0.0195 for the base rate.
+
+Checked and not used: a trained **error-type model** (HistGradientBoosting on the 15 features, the signal and the
+fixture's reject mix over 500 / 50 units, predicting the next failure's type). On the test slice it was no better
+than simply showing the fixture's own recent mix (log loss 1.42 vs 1.41 on every unit, 1.27 vs 1.30 at alerts;
+both far better than the plant-wide mix, 1.76), so the alert shows the mix.
 
 ## Limits — read before relying on it
 
@@ -104,7 +125,8 @@ trees") and a score where 1 = that channel's alarm threshold.
   export before trusting the percentages to a few points.
 - **No record of real fixes.** Without recalibration / fixture-swap logs, R2's "recentre this fixture" list
   cannot be shown to prevent rejects, and the model cannot learn what a fix looks like.
-- **Scores are not probabilities.** An alert means "drifting", not "x % chance of a reject".
+- **Scores are not probabilities.** An alert means "drifting", not "x % chance of a reject". The risk band is
+  the closest thing, and its percentages did not hold from the tune to the test weeks (see above).
 - **Output rejects only.** WP2 labels P2/P4 *output* failures; pressure / stability statuses (counted by WP1)
   are left out on purpose.
 - **Retrain** after changes to limits, recipes or firmware, and when the real-reject rate shifts (it fell about

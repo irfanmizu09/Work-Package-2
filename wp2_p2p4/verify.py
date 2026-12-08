@@ -10,6 +10,7 @@ server would get them. The same window goes through the offline path: load.load 
   3 scores    the detector's score equal
   4 alarms    the same warnings / alarms raised and cleared, at the same unit (for the pair: each channel)
   5 app list  the app's alert list holds exactly the raises its tracker made (for the pair: either channel)
+  6 context   each alert's fixture reject mix (last 500 first passes) and, for the pair, its risk equal offline
 Any difference is listed (first few per check) and the exit code is 1.
 
     python verify.py                                    # test split, 3 machines, CUSUM as live uses it
@@ -29,6 +30,7 @@ import detectors as dt
 import features as fx
 import live
 import load
+import risk as rk_
 
 
 class Recording(fx.FeatureEngine):
@@ -169,6 +171,27 @@ def run(split="test", machines=(9990675, 9990771, 20190405), start=None, end=Non
         [] if app_raised == trk_raised else
         [f"live alert list has {len(app_raised)} raises, its tracker {len(trk_raised)}"])
     s_o = range(n_tr)
+
+    # 6: the context on each alert equals the offline numbers: the fixture's reject mix over its last 500 first
+    # passes (risk.mix_offline) and, for the pair, the reject-cluster risk (risk.Risk on the offline scores)
+    u = rk_.units_of(raw[raw.attempt_no == 1])
+    mix = rk_.mix_offline(u)[0][rk_.unit_rows(meta, u)]
+    rkm = getattr(det, "risk", None) if pair else None
+    r_off = rkm.risk(s_off[:, 1], F) if rkm is not None else None
+    row = {(k, tt[i]): i for k, ii in off.items() for i in ii}
+    bad6 = []
+    for a in lv.alerts:
+        k = (a["equipmentid"], a["deviceid"], a["fixture"], a["signal"])
+        i = row.get((k, a["raised"].value))
+        if i is None:
+            bad6.append(f"{k} {a['raised']}: no offline row")
+            continue
+        if mix[i, :len(rk_.TYPES)].astype(int).tolist() != a["mix"]:
+            bad6.append(f"{k} {a['raised']}: reject mix offline {mix[i, :len(rk_.TYPES)].astype(int).tolist()}, "
+                        f"live {a['mix']}")
+        if r_off is not None and abs(r_off[i] - a["risk"]) > 1e-12:
+            bad6.append(f"{k} {a['raised']}: risk offline {r_off[i]:.6f}, live {a['risk']:.6f}")
+    fails["6 each alert's reject mix" + (" and risk" if r_off is not None else "") + " equal"] = bad6
 
     print(f"\n  compared {n_cmp:,} feature rows on {len(off):,} streams, {len(s_o):,} alarm transitions")
     ok = True

@@ -5,7 +5,10 @@ Same steps as the offline scripts, one chunk of rows at a time, in time order:
   clean      load.prepare (step a): first passes only, v = 100 * error / tol, or the reason there is none
   features   features.FeatureEngine (step c), state kept between chunks
   score      saved trees (alerts.py --train) or CUSUM (step e)
-  alarm      detectors.AlarmTracker per machine / device / fixture / signal (step e)
+  alarm      detectors.AlarmTracker per machine / device / fixture / signal (step e); for the frozen pair
+             detectors.PairTracker (either channel)
+  context    each alert also carries the fixture's own reject mix over its last 500 first passes
+             (risk.MixTracker) and, for the pair, a reject-cluster risk band (risk.py, out/risk_all_s0.joblib)
   recal      recalibration events (recal.py) queued with add_recals(); each is applied before the first
              unit tested at or after its time (as features.replay), or by apply_due(now): the fixture's
              streams restart and re-learn their centre, the tracker resets, open alerts close as
@@ -30,6 +33,7 @@ import pandas as pd
 import detectors as dt
 import features as fx
 import load
+import risk as rk_
 
 RAW_COLUMNS = load.COLUMNS + ["attempt_no"]
 NUMERIC = ["equipmentid", "fixture", "attempt_no", "failed"] + \
@@ -61,9 +65,13 @@ def detector(path=None):
         art = joblib.load(path)
         if art.get("kind") == "pair":
             b = art["budgets"]
-            return dt.Pair(art["model"], art["cusum"], art["trees"]), art["persist"], \
+            det = dt.Pair(art["model"], art["cusum"], art["trees"])
+            rp = os.path.join(os.path.dirname(path), f"risk_{art['trained_on']}.joblib")
+            det.risk = joblib.load(rp)["risk"] if os.path.exists(rp) else None
+            return det, art["persist"], \
                 (f"CUSUM OR real-reject trees (frozen setup, {art['trained_on']}; CUSUM at {b['cusum']}, trees at "
-                 f"{b['trees']}, total {art['budget']} alerts / machine / day)")
+                 f"{b['trees']}, total {art['budget']} alerts / machine / day"
+                 f"{'; with risk band' if det.risk is not None else ''})")
         return dt.Trained(art["model"], **art["thresholds"]), art["persist"], \
             f"trained trees ({art['trained_on']}, budget {art['budget']} false alarms / machine / day)"
     th = {"warn": 6.0, "alarm": 10.0}
@@ -127,6 +135,8 @@ class Live:
         self.lim = load.limits() if lim is None else lim
         self.fe = fx.FeatureEngine()
         self.pair = getattr(det, "kind", "") == "pair"
+        self.rk = getattr(det, "risk", None) if self.pair else None
+        self.mix = rk_.MixTracker()   # fixture -> its reject mix over the last 500 / 50 first passes
         self.tr = dt.PairTracker(det, persist) if self.pair else             dt.AlarmTracker(det.thresholds.get("warn"), det.thresholds["alarm"], persist)
         self.report_from = pd.Timestamp(report_from) if report_from is not None else None
         self.group_min, self.keep_units = group_min, keep_units
@@ -272,11 +282,14 @@ class Live:
         col = {k: p[k].to_numpy() for k in ("serialno", "equipmentid", "deviceid", "fixture", "status")}
         sv = {s: [p[c].to_numpy() for c in (f"v_{s}", f"kind_{s}", f"band_ok_{s}", f"output_{s}", f"error_{s}")]
               for s in load.SIGNALS}
+        typ = rk_.fail_type(p.status)
         todo, F = [], []
         for i in range(len(p)):
             while self.pending and self.pending[0][0] <= t[i]:      # recal before the first unit at/after it
                 r = self.pending.pop(0)
                 todo.append(("recal", r, self.fe.recal(*r[1:5])))
+            mix = self.mix.update((int(col["equipmentid"][i]), str(col["deviceid"][i]), int(col["fixture"][i])),
+                                  int(typ[i]))
             for s in load.SIGNALS:
                 v, kind, bo, o, e = (a[i] for a in sv[s])
                 if v != v:
@@ -285,7 +298,7 @@ class Live:
                 self.n["readings"] += 1
                 unit = (t[i], col["serialno"][i], float(v), o, e, col["status"][i])
                 out = self.fe.update(key[0], key[1], key[2], s, float(v), kind == "out_of_band", t[i])
-                todo.append((key, t[i], None if out is None else out[1], bool(bo), unit))
+                todo.append((key, t[i], None if out is None else out[1], bool(bo), unit, mix))
                 if out is not None:
                     F.append(out[0])
         if not todo:
@@ -298,7 +311,7 @@ class Live:
             if item[0] == "recal":
                 events += self._recal_alerts(item[1], item[2])
                 continue
-            key, ti, ex, bo, unit = item
+            key, ti, ex, bo, unit, mix = item
             # history in time order, so an alert lists only the units tested up to its own raise
             h = self.hist.get(key)
             if h is None:
@@ -310,7 +323,7 @@ class Live:
             self.last[key] = (f, ex, bo, sc)
             ch = self.tr.update(key, sc)
             if ch:
-                ev = self._event(key, ti, ch, f, ex, bo, sc)
+                ev = self._event(key, ti, ch, f, ex, bo, sc, mix)
                 if ev:
                     events.append(ev)
                 g = self._group(key, ti)
@@ -320,7 +333,7 @@ class Live:
         self.events.extend(events)
         return events
 
-    def _event(self, key, ti, ch, f, ex, bo, sc):
+    def _event(self, key, ti, ch, f, ex, bo, sc, mix):
         t = pd.Timestamp(int(ti))
         quiet = self.report_from is not None and t < self.report_from
         if ch[1] == "ok":
@@ -336,7 +349,11 @@ class Live:
              "signal": key[3], "drift_start": onset, "shift_pct": shift, "level_pct": level, "machine_move": mm,
              "sigma": sigma, "units_to_limit": eta, "score": self._score(sc), "band_ok": bo, "features": F,
              "channels": self.tr.channels(key) if self.pair else [getattr(self.det, "kind", "")],
-             "units": units, "cleared": None, "why": why(F), "peers": npeer}
+             "units": units, "cleared": None, "why": why(F), "peers": npeer,
+             "mix": mix[:len(rk_.TYPES)].astype(int).tolist()}
+        if self.rk is not None:
+            a["risk"] = float(self.rk.risk(np.atleast_1d(sc)[1], f)[0])
+            a["risk_band"] = rk_.band(a["risk"])
         if quiet:
             if ch[1] in ("warning", "alarm"):
                 self.open[key] = len(self.alerts)
@@ -384,13 +401,23 @@ class Live:
         cols = ["raised", "level", "equipmentid", "deviceid", "fixture", "signal", "drift_start", "shift_pct",
                 "level_pct", "units_to_limit", "score", "band_ok", "cleared"]
         rows = [{**{c: a[c] for c in cols}, "raised_by": ", ".join(a.get("channels") or []), "cleared_by": a.get("cleared_reason") or ("back to normal" if a["cleared"] is not None else ""),
-                 "units_since_start": len(a["units"]), "why": "; ".join(w[0] for w in a["why"])}
+                 "units_since_start": len(a["units"]), "why": "; ".join(w[0] for w in a["why"]),
+                 "risk_band": a.get("risk_band", ""), "recent_fails": _mix_short(a.get("mix"))}
                 for a in self.alerts if not a.get("hidden")]
-        t = pd.DataFrame(rows, columns=cols + ["raised_by", "cleared_by", "units_since_start", "why"])
+        t = pd.DataFrame(rows, columns=cols + ["raised_by", "cleared_by", "units_since_start", "why", "risk_band",
+                                           "recent_fails"])
         for c in ("shift_pct", "level_pct", "units_to_limit", "score"):
             t[c] = pd.to_numeric(t[c]).round(3 if c == "score" else 1)
         t["signal"] = t.signal.str.upper()
         return t
+
+
+def _mix_short(mix):
+    """'leak 7, P2 output 3' (the fixture's failures in its last 500 first passes), '' when none."""
+    if not mix:
+        return ""
+    c = np.asarray(mix)
+    return ", ".join(f"{rk_.TYPE_NAMES[rk_.TYPES[k]]} {c[k]}" for k in np.argsort(-c, kind="stable") if c[k] > 0)
 
 
 def why(F):
@@ -422,6 +449,15 @@ def message(a):
              if a["drift_start"] is not None else f"{len(a['units'])} recent units on this fixture.",
              (f"Raised by: {' and '.join(a['channels'])}; score {a['score']:.2f} (1 = alarm threshold)."
               if a.get("channels") and a["channels"][0] in ("cusum", "trees") else f"Model score {a['score']:.3f}.")]
+    if a.get("risk_band"):
+        lines.append(f"Reject-cluster risk: {a['risk_band']} ({a['risk']:.1%})." + (
+            " On the test weeks about 8 in 100 alerts in this band were followed by 3+ rejects within 200 units."
+            if a["risk_band"] == "raised" else
+            " On the test weeks about 1 in 100 alerts in this band were followed by 3+ rejects within 200 units."))
+    if a.get("mix") is not None:
+        m = a["mix"]           # TYPES order: p2_output, p4_output, leak, pressure, atmos, serial, other
+        lines.append(rk_.mix_text(m) + (" Mostly leak / pressure: check seals and pneumatics before recentring."
+                                        if sum(m) >= 3 and m[2] + m[3] > sum(m) / 2 else ""))
     if not a["band_ok"]:
         lines.append("Note: this device's limit differs from the limits table in this period (step b).")
     return title, lines
