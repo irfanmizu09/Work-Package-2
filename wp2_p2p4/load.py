@@ -9,10 +9,11 @@ One row per FIRST-PASS test (attempt_no == 1). Per signal s in (p2, p4):
 Plus status_cat: p2_output / p4_output / p2p4_pressure (stab, fill timeout, mensor, pressure tol:
 pneumatic, not output, kept OUT of the output label) / other_fail / good.
 
-Limits: there is no DPSCFTLimits file on disk, but WP1 used it to build
-  p*_rel_dev = (output - target) / target   and   p*_dev_tol = (output - target) / tol,
-so target and tol are solved back per device (exact: one value per device). If the real limits
-file turns up, pass it to limits(path=...) and it is used instead.
+Limits: the real DPSCFTLimits export (WP1's data/raw/DPSCFTLimits.rpt, copied to ../limits/, git-ignored) is
+used when it is there: P*OutputTarget and P*OutputTol per device. Without it, target and tol are solved back from
+WP1's p*_rel_dev = (output - target) / target and p*_dev_tol = (output - target) / tol (one value per device). The
+two agree on all 127 device-signals in the data (target within 0.01, tol within 1%), so results built on either
+are the same; the file also covers products the data has not seen yet (528 devices).
 
 Serial numbers never leave this module: they are replaced by unit_key, a keyed hash whose salt
 lives in out/.salt (git-ignored).
@@ -52,11 +53,12 @@ def read(split, columns, filters=None):
     return pd.read_parquet(os.path.join(data_dir(), split), columns=columns, filters=filters)
 
 
-def limits(path=None, refresh=False):
-    """Per device and signal: target, tol. Cached in out/limits.csv."""
+def limits(path=None, refresh=False, recovered=False):
+    """Per device and signal: target, tol. From the real limits file (path, or LIMITS_RPT when it exists);
+    recovered=True (or no file) solves them back from the data, cached in out/limits.csv."""
     cache = os.path.join(OUT, "limits.csv")
-    if path:
-        return _limits_file(path)
+    if path or (not recovered and os.path.exists(LIMITS_RPT)):
+        return _limits_file(path or LIMITS_RPT)
     if os.path.exists(cache) and not refresh:
         return pd.read_csv(cache)
     rows = []
@@ -79,8 +81,35 @@ def limits(path=None, refresh=False):
     return g
 
 
-def _limits_file(path):
-    raise NotImplementedError("send the DPSCFTLimits file and its format; the recovered table is used meanwhile")
+LIMITS_RPT = os.path.join(HERE, "..", "limits", "DPSCFTLimits.rpt")     # git-ignored (limits/)
+
+
+def _limits_file(path=LIMITS_RPT):
+    """The real limits export (fixed-width .rpt: a header line, a dashed line giving the column widths, then one
+    row per DeviceID). -> per device and signal: target, tol (P*OutputTarget, P*OutputTol), do_test, press_tol.
+    A signal whose target and tol are both 0 is not tested on that device and is left out."""
+    with open(path, encoding="utf-8-sig") as f:
+        lines = f.read().splitlines()
+    head, dash = lines[0], lines[1]
+    spans, i = [], 0
+    for part in dash.split(" "):
+        if part:
+            spans.append((i, i + len(part)))
+        i += len(part) + 1
+    names = [head[a:b].strip() for a, b in spans]
+    recs = [[ln[a:b].strip() for a, b in spans] for ln in lines[2:]
+            if ln.strip() and not ln.lstrip().startswith("(")]      # blank lines and "(n rows affected)"
+    raw = pd.DataFrame(recs, columns=names)
+    rows = []
+    for s in SIGNALS:
+        S = s.upper()
+        d = pd.DataFrame({"deviceid": raw.DeviceID, "signal": s,
+                          "target": pd.to_numeric(raw[f"{S}OutputTarget"], errors="coerce"),
+                          "tol": pd.to_numeric(raw[f"{S}OutputTol"], errors="coerce"),
+                          "do_test": pd.to_numeric(raw[f"Do{S}Test"], errors="coerce"),
+                          "press_tol": pd.to_numeric(raw[f"{S}TargetPressTol"], errors="coerce")})
+        rows.append(d[(d.tol > 0) | (d.target != 0)])
+    return pd.concat(rows, ignore_index=True)
 
 
 def _salt():
@@ -227,7 +256,8 @@ if __name__ == "__main__":
     lim = limits()
     for s in SIGNALS:
         l = lim[lim.signal == s]
-        print(f"limits {s.upper()}: {len(l)} devices, max sd target {l.target_sd.max():.2g}, tol {l.tol_sd.max():.2g}")
+        sd = f", max sd target {l.target_sd.max():.2g}, tol {l.tol_sd.max():.2g}" if "target_sd" in l else " (limits file)"
+        print(f"limits {s.upper()}: {len(l)} devices{sd}")
     d = load(a.split, [int(m) for m in a.machines.split(",")] if a.machines else None, a.start, a.end, lim)
     summary(d)
     print("\nper machine (rows, P2 measured, P4 measured, P2 / P4 output fails):")
