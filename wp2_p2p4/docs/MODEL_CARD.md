@@ -27,8 +27,16 @@ Why this setup: CUSUM's alerts are followed by the most extra real rejects but c
 warn before the first reject far more often but point less sharply. Together they keep CUSUM's extra rejects and
 add most of the trees' early warning (table below). Over 5 seeds it is the steadiest of the settings tried.
 
-WP1's inputs (reject counts, product, machine) were tried in the trees (`wp1inputs.py`, 5 seeds) and are
-**not** used: reject counts gave no reliable gain, product and machine made it worse.
+Checked and **not** used (each over seeds 0–4 on both exams):
+- WP1's inputs in the trees (`wp1inputs.py`): reject counts gave no reliable gain; product and machine made it
+  worse.
+- Lot awareness (`lotcheck.py`, LotID from WP1's raw export): lots change every ~65 units and machine-wide, which
+  WP2's machine-move correction already removes; about 7 % of CUSUM's and 2 % of the frozen pair's alerts come
+  right after a lot change.
+- Retest-confirmed labels (`retest.py --train`): 68 % of first-test P2/P4 output rejects pass on retest (46 % on
+  the same fixture, 70–80 % elsewhere), so most rejects are fixture / test rejects. Teaching the trees only those
+  (or leaving bad parts out) warned before the 1st reject less often (−3 to −13 points) with no gain elsewhere:
+  the current label is already mostly fixture rejects.
 
 ## Data
 
