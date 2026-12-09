@@ -1,0 +1,170 @@
+"""reasons - why an alert was raised, in plain words (WP1 gives reasons per unit; WP2's alerts now do too).
+
+The 15 features are grouped into what an operator would recognise:
+  shift      shifted from its own normal               d_s, d_m, d_l, abs_d_s, abs_d_m
+  trend      still moving towards the limit            trend, toward
+  cusum      small shift that keeps going (CUSUM)      cusum
+  limit      close to the limit                        headroom, eta_log, near_g
+  peers      different from the machine's other        near_diff, rej_diff (often: the OTHER fixtures of the
+             fixtures                                  machine are near the limit / rejecting, this one not yet)
+  rejects    rejects on this fixture lately            rej_w200
+(warm, the warm-up gate, is never changed.)
+
+Trees channel: each group in turn is set back to a NORMAL fixture's value (the median of the fit slice's quiet,
+healthy rows) and the drop in the trees' score is that group's share of the alert. The groups that carry most of
+the score are the reasons. Groups overlap (the trees use them together), so the falls do not add up to 100 %. No SHAP: one prediction per group, so it is cheap enough for every live alert and
+exactly repeatable offline (verify.py check 6).
+CUSUM channel: its score IS the CUSUM statistic (counted only when moving towards the limit), so its reason is
+that number and the shift behind it.
+
+    python reasons.py          # normal values -> out/reasons_ref.json, and a check on the test slice's alerts
+"""
+import json
+import os
+import time
+
+import numpy as np
+import pandas as pd
+
+import detectors as dt
+import features as fx
+import load
+
+FI = {f: i for i, f in enumerate(fx.FEATS)}
+GROUPS = {
+    "shift": (["d_s", "d_m", "d_l", "abs_d_s", "abs_d_m"], "shifted from its own normal"),
+    "trend": (["trend", "toward"], "still moving towards the limit"),
+    "cusum": (["cusum"], "small shift that keeps going (CUSUM)"),
+    "limit": (["headroom", "eta_log", "near_g"], "close to the limit"),
+    "peers": (["near_diff", "rej_diff"], "different from the machine's other fixtures"),
+    "rejects": (["rej_w200"], "rejects on this fixture lately"),
+}
+REF = os.path.join(load.OUT, "reasons_ref.json")
+MIN_SHARE = 0.15          # a group is a reason when it carries at least this share of the trees' score
+TOP = 3
+
+
+def value_text(g, f):
+    """The numbers behind a group, from the feature row f."""
+    F = dict(zip(fx.FEATS, map(float, f)))
+    if g == "shift":
+        return f"{F['d_m']:+.1f} σ over the last ~100 units ({F['d_s']:+.1f} σ over the last ~30)"
+    if g == "trend":
+        # trend is already signed towards the nearer limit (features.py): > 0 = heading out
+        return f"{abs(F['trend']):.2f} σ per 100 units {'towards' if F['trend'] > 0 else 'away from'} the nearer limit"
+    if g == "cusum":
+        return f"CUSUM {F['cusum']:.1f}"
+    if g == "limit":
+        eta = 10 ** F["eta_log"] - 1
+        return (f"{F['headroom'] * 100:.0f} % of tolerance left" +
+                (f", ~{eta:,.0f} units to the limit" if eta < 9e4 else "") +
+                (f", {F['near_g']:.0%} of recent units at 80-100 %" if F["near_g"] >= 0.005 else ""))
+    if g == "peers":
+        nd, rd = F["near_diff"], F["rej_diff"]
+        part = lambda x, what: (f"this fixture {x:+.1%} {what}" if x >= 0 else
+                                f"the other fixtures {-x:+.1%} {what}")
+        return f"{part(nd, 'more units near the limit')}, {part(rd, 'more rejects')} (same machine and device)"
+    if g == "rejects":
+        return f"{F['rej_w200']:.0f} rejects in the last 200 units"
+    return ""
+
+
+def reference(refresh=False):
+    """Normal values (15) = median of fit-slice rows that are healthy: real (not injected), limits trusted, no
+    reject in the last 200 units and no reject cluster coming (realtarget's label 0). Cached as json."""
+    if os.path.exists(REF) and not refresh:
+        with open(REF) as fh:
+            return np.array(json.load(fh)["normal"], float)
+    import evaluate as ev
+    import realtarget as rt
+    meta, F, *_ = ev.build(None, 0)
+    sl, ok = ev.slices(meta)
+    y, use = rt.real_labels(meta)
+    m = (sl == "fit") & ok & use & (y == 0) & (F[:, FI["rej_w200"]] == 0) & (F[:, FI["warm"]] >= 0.34)
+    ref = np.nanmedian(F[m], axis=0)
+    with open(REF, "w") as fh:
+        json.dump({"normal": ref.tolist(), "feats": fx.FEATS, "rows": int(m.sum()),
+                   "from": "fit slice, healthy rows (reasons.py)"}, fh, indent=1)
+    return ref
+
+
+def trees_shares(trees, f, ref):
+    """{group: share of the trees' score that goes away when the group is set to normal}."""
+    f = np.asarray(f, float)
+    X = np.repeat(f[None, :], len(GROUPS) + 1, axis=0)
+    for j, (cols, _) in enumerate(GROUPS.values(), start=1):
+        for c in cols:
+            X[j, FI[c]] = ref[FI[c]]
+    s = trees.scores(X)
+    if s[0] <= 0:
+        return {g: 0.0 for g in GROUPS}
+    return {g: float(max(0.0, (s[0] - s[j]) / s[0])) for j, g in enumerate(GROUPS, start=1)}
+
+
+def explain(det, f, channels, ref):
+    """Plain-language reasons for one alert: [(short, long)], strongest first."""
+    out = []
+    names = channels or []
+    if "trees" in names and getattr(det, "kind", "") == "pair" and ref is not None:
+        sh = trees_shares(det.channels[1], f, ref)
+        top = [g for g in sorted(sh, key=lambda g: -sh[g]) if sh[g] >= MIN_SHARE][:TOP]
+        for g in top:
+            out.append((f"{g} {sh[g]:.0%}", f"{GROUPS[g][1]}: {value_text(g, f)} "
+                                             f"(back at normal, the trees' score falls {sh[g]:.0%})"))
+        if not top:
+            out.append(("mixed", "no single cause: several small departures together (trees)"))
+    if "cusum" in names:
+        th = det.channels[0].thresholds if getattr(det, "kind", "") == "pair" else det.thresholds
+        out.append(("cusum", f"{GROUPS['cusum'][1]}: {value_text('cusum', f)} (warning line {th['warn']:.2g}, "
+                             f"alarm line {th['alarm']:.2g}); {value_text('shift', f)}"))
+    return out
+
+
+def run():
+    import evaluate as ev
+    import live
+    t0 = time.time()
+    ref = reference(refresh=True)
+    meta, F, *_ = ev.build(None, 0)
+    sl, ok = ev.slices(meta)
+    det, persist, _ = live.detector(os.path.join(load.OUT, "model_pair_all_s0.joblib"))
+    rows = np.flatnonzero((sl == "test") & ok & (meta.ep.to_numpy() < 0))
+    sub, S = meta.iloc[rows], det.scores(F[rows])
+    raised = []
+    for key, idx in dt.key_groups(sub):
+        tr = dt.PairTracker(det, persist)
+        for i in idx:
+            ch = tr.update(key, S[i])
+            if ch and ch[0] == "ok":
+                raised.append((rows[i], tr.channels(key)))
+    trees_al = [i for i, c in raised if "trees" in c]
+    print(f"{len(raised):,} alert raises on the test slice (real rows), {len(trees_al):,} with the trees channel "
+          f"({time.time() - t0:.0f}s)")
+    trees = det.channels[1]
+    warn = trees.thresholds["warn"]
+    top, alone, other = [], 0, []
+    for i in trees_al:
+        sh = trees_shares(trees, F[i], ref)
+        g = max(sh, key=sh.get)
+        top.append(g if sh[g] >= MIN_SHARE else "mixed")
+        X = F[i].copy()
+        for c in GROUPS[g][0]:
+            X[FI[c]] = ref[FI[c]]
+        alone += trees.scores(X[None, :])[0] < warn
+        other.append(np.median([v for k, v in sh.items() if k != g]))
+    n = max(1, len(trees_al))
+    print(f"\nTrees alerts: setting the top reason back to normal drops the score below the warning line in "
+          f"{alone / n:.0%} of them; the top reason carries {np.median([max(trees_shares(trees, F[i], ref).values()) for i in trees_al]):.0%} "
+          f"of the score (median), the other groups {np.median(other):.0%} each")
+    print("\nTop reason of the trees alerts:")
+    print(pd.Series(top).map(lambda g: GROUPS[g][1] if g in GROUPS else "several small departures").value_counts()
+          .to_string())
+    for i, c in raised[:3]:
+        print("\n", meta.iloc[i][["testtime", "signal"]].to_dict(), c)
+        for _, txt in explain(det, F[i], c, ref):
+            print("   -", txt)
+    print(f"\nsaved {REF} ({time.time() - t0:.0f}s)")
+
+
+if __name__ == "__main__":
+    run()

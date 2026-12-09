@@ -7,7 +7,7 @@ Same steps as the offline scripts, one chunk of rows at a time, in time order:
   score      saved trees (alerts.py --train) or CUSUM (step e)
   alarm      detectors.AlarmTracker per machine / device / fixture / signal (step e); for the frozen pair
              detectors.PairTracker (either channel)
-  context    each alert also carries the fixture's own reject mix over its last 500 first passes
+  context    each alert says why (reasons.py: what pushed each channel's score up), and carries the fixture's own reject mix over its last 500 first passes
              (risk.MixTracker) and, for the pair, a reject-cluster risk band (risk.py, out/risk_all_s0.joblib)
   recal      recalibration events (recal.py) queued with add_recals(); each is applied before the first
              unit tested at or after its time (as features.replay), or by apply_due(now): the fixture's
@@ -33,6 +33,7 @@ import pandas as pd
 import detectors as dt
 import features as fx
 import load
+import reasons as rs_
 import risk as rk_
 
 RAW_COLUMNS = load.COLUMNS + ["attempt_no"]
@@ -68,6 +69,7 @@ def detector(path=None):
             det = dt.Pair(art["model"], art["cusum"], art["trees"])
             rp = os.path.join(os.path.dirname(path), f"risk_{art['trained_on']}.joblib")
             det.risk = joblib.load(rp)["risk"] if os.path.exists(rp) else None
+            det.reasons_ref = rs_.reference() if os.path.exists(rs_.REF) else None
             return det, art["persist"], \
                 (f"CUSUM OR real-reject trees (frozen setup, {art['trained_on']}; CUSUM at {b['cusum']}, trees at "
                  f"{b['trees']}, total {art['budget']} alerts / machine / day"
@@ -351,6 +353,7 @@ class Live:
              "channels": self.tr.channels(key) if self.pair else [getattr(self.det, "kind", "")],
              "units": units, "cleared": None, "why": why(F), "peers": npeer,
              "mix": mix[:len(rk_.TYPES)].astype(int).tolist()}
+        a["reasons"] = rs_.explain(self.det, f, a["channels"], getattr(self.det, "reasons_ref", None))
         if self.rk is not None:
             a["risk"] = float(self.rk.risk(np.atleast_1d(sc)[1], f)[0])
             a["risk_band"] = rk_.band(a["risk"])
@@ -402,10 +405,11 @@ class Live:
                 "level_pct", "units_to_limit", "score", "band_ok", "cleared"]
         rows = [{**{c: a[c] for c in cols}, "raised_by": ", ".join(a.get("channels") or []), "cleared_by": a.get("cleared_reason") or ("back to normal" if a["cleared"] is not None else ""),
                  "units_since_start": len(a["units"]), "why": "; ".join(w[0] for w in a["why"]),
-                 "risk_band": a.get("risk_band", ""), "recent_fails": _mix_short(a.get("mix"))}
+                 "risk_band": a.get("risk_band", ""), "recent_fails": _mix_short(a.get("mix")),
+                 "reasons": "; ".join(r[0] for r in a.get("reasons") or [])}
                 for a in self.alerts if not a.get("hidden")]
         t = pd.DataFrame(rows, columns=cols + ["raised_by", "cleared_by", "units_since_start", "why", "risk_band",
-                                           "recent_fails"])
+                                           "recent_fails", "reasons"])
         for c in ("shift_pct", "level_pct", "units_to_limit", "score"):
             t[c] = pd.to_numeric(t[c]).round(3 if c == "score" else 1)
         t["signal"] = t.signal.str.upper()
@@ -449,6 +453,8 @@ def message(a):
              if a["drift_start"] is not None else f"{len(a['units'])} recent units on this fixture.",
              (f"Raised by: {' and '.join(a['channels'])}; score {a['score']:.2f} (1 = alarm threshold)."
               if a.get("channels") and a["channels"][0] in ("cusum", "trees") else f"Model score {a['score']:.3f}.")]
+    if a.get("reasons"):
+        lines.append("Why: " + " · ".join(r[1] for r in a["reasons"]) + ".")
     if a.get("risk_band"):
         lines.append(f"Reject-cluster risk: {a['risk_band']} ({a['risk']:.1%})." + (
             " On the test weeks about 8 in 100 alerts in this band were followed by 3+ rejects within 200 units."

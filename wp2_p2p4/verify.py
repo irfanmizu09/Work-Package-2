@@ -10,7 +10,7 @@ server would get them. The same window goes through the offline path: load.load 
   3 scores    the detector's score equal
   4 alarms    the same warnings / alarms raised and cleared, at the same unit (for the pair: each channel)
   5 app list  the app's alert list holds exactly the raises its tracker made (for the pair: either channel)
-  6 context   each alert's fixture reject mix (last 500 first passes) and, for the pair, its risk equal offline
+  6 context   each alert's reasons, fixture reject mix (last 500 first passes) and, for the pair, its risk equal offline
 Any difference is listed (first few per check) and the exit code is 1.
 
     python verify.py                                    # test split, 3 machines, CUSUM as live uses it
@@ -30,6 +30,7 @@ import detectors as dt
 import features as fx
 import live
 import load
+import reasons as rs_
 import risk as rk_
 
 
@@ -191,7 +192,11 @@ def run(split="test", machines=(9990675, 9990771, 20190405), start=None, end=Non
                         f"live {a['mix']}")
         if r_off is not None and abs(r_off[i] - a["risk"]) > 1e-12:
             bad6.append(f"{k} {a['raised']}: risk offline {r_off[i]:.6f}, live {a['risk']:.6f}")
-    fails["6 each alert's reject mix" + (" and risk" if r_off is not None else "") + " equal"] = bad6
+        why_off = rs_.explain(det, F[i], a["channels"], getattr(det, "reasons_ref", None))
+        if why_off != a["reasons"]:
+            bad6.append(f"{k} {a['raised']}: reasons offline {[w[0] for w in why_off]}, "
+                        f"live {[w[0] for w in a['reasons']]}")
+    fails["6 each alert's reasons, reject mix" + (" and risk" if r_off is not None else "") + " equal"] = bad6
 
     print(f"\n  compared {n_cmp:,} feature rows on {len(off):,} streams, {len(s_o):,} alarm transitions")
     ok = True

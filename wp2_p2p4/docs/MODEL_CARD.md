@@ -85,6 +85,7 @@ python verify.py                     # live pipeline == offline scripts (3 machi
 python verify.py --machines ""       # all machines
 python freeze.py                     # save the frozen pair -> out/model_pair_all_s0.joblib
 python risk.py                       # risk curves + error-type test -> out/risk_all_s0.joblib
+python reasons.py                    # normal values for the reasons -> out/reasons_ref.json, + test check
 python verify.py --model out/model_pair_all_s0.joblib   # the same check for the frozen pair
 python seeds.py --summary            # the table above
 python leadtime.py                   # WP1's early-warning test
@@ -94,14 +95,24 @@ python leadtime.py                   # WP1's early-warning test
 checks, stream by stream, that the same readings reach the feature engine, all 15 features and the scores are
 equal, and the same warnings / alarms are raised and cleared as in the offline scripts. A deliberately broken
 live side fails it. For the pair it checks each channel's warnings / alarms, and that the app's alert list holds
-exactly the raises of "either channel". Check 6: each alert's reject mix and risk equal the offline numbers.
+exactly the raises of "either channel". Check 6: each alert's reasons, reject mix and risk equal the offline numbers.
 
 The live app (`app.py`) lists the frozen pair first. Each alert says which channel raised it ("Raised by: cusum,
 trees") and a score where 1 = that channel's alarm threshold.
 
 ## Context on each alert (`risk.py`)
 
-Each alert also carries two things, both checked on the test slice before they were shown:
+Each alert also carries three things, all checked on the test slice before they were shown:
+
+- **Why** (`reasons.py`): the inputs are grouped into what an operator recognises (shifted from its own normal,
+  moving towards the limit, CUSUM, close to the limit, different from the machine's other fixtures, recent
+  rejects). For the trees, each group in turn is set back to a healthy fixture's value (median of the fit slice's
+  healthy rows) and the fall in the trees' score is that group's weight; groups taking 15 % or more are listed,
+  up to 3. For CUSUM the reason is its own statistic, with its warning and alarm lines, and the shift behind it.
+  On the test slice's 1,236 trees alerts, setting the top reason alone back to normal drops the score below the
+  warning line in 56 % of them. Top reasons there: different from the machine's other fixtures 604 (in 89 % of
+  them the OTHER fixtures of the machine have more units near the limit or more rejects, this one not yet), close
+  to the limit 453, moving towards the limit 90, several small departures 62, shifted from its own normal 19.
 
 - **The fixture's recent failures**: how many of its last 500 first passes failed, and with what (P2 output, P4
   output, leak, pressure, ATMOS, serial code / grading, other). When more than half are leak / pressure, the alert
