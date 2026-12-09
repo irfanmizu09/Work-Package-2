@@ -37,7 +37,7 @@ def freeze(total=TOTAL, seed=0):
     th_r = ev.tune(sctu, model.scores(F[tu]), br, 10 * br, PERSIST)
     path = os.path.join(load.OUT, f"model_pair_{tag}.joblib")
     joblib.dump({"kind": "pair", "feats": fx.FEATS, "model": model.model, "cusum": th_c, "trees": th_r,
-                 "persist": PERSIST, "budget": total, "budgets": {"cusum": bc, "trees": br}, "trained_on": tag,
+                 "persist": PERSIST, "step_down": dt.STEP_DOWN, "budget": total, "budgets": {"cusum": bc, "trees": br}, "trained_on": tag,
                  "fit_rows": n, "fit_positives": npos, "fit_to": str(ev.T_TUNE)}, path)
     print(f"real-reject trees: {npos:,} positives / {n:,} rows; CUSUM {th_c} at {bc}, trees {th_r} at {br} "
           f"({time.time() - t0:.0f}s)")

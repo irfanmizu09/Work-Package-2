@@ -47,8 +47,11 @@ def info(model):
     print(f"  CUSUM   warning {s['cusum']['warn']:.3g}, alarm {s['cusum']['alarm']:.3g}")
     print(f"  trees   {s['trees_model']['trees']} trees x <= {s['trees_model']['max_leaf_nodes']} leaves on "
           f"{s['trees_model']['inputs']} features; warning {s['trees']['warn']:.3g}, alarm {s['trees']['alarm']:.3g}")
+    sd = s.get("step_down")
     print(f"  alarm after {s['persist']} readings in a row, clears after {s['clear_n']} quiet readings; "
           f"about {s['budget']} alerts / machine / day")
+    print(f"  alarm steps down to a warning after {sd[1]} readings under {sd[0]:g} x the alarm line" if sd else
+          "  alarm stays until the stream is quiet (no step-down)")
     print(f"  risk band raised at >= {s['risk']['band']:.0%} chance of >= {s['risk']['cluster']} rejects in "
           f"{s['risk']['horizon']} units; limits for {s['limits']['devices']} devices ({s['limits']['source']})")
     print(f"  trained: {s['trained']}")

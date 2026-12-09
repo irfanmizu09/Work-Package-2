@@ -20,7 +20,7 @@ It never uses a unit's own result to warn about that unit. Every input comes fro
 | inputs | 15 streaming features per stream (`features.py`): short / medium / long departure from the fixture's own centre, trend, CUSUM, room left to the limit, units to the limit, share near the limit, recent rejects; the machine-wide move is removed | own centre warms up over 120 units; restarts after 12 h idle or a recalibration |
 | channel 1 | **CUSUM** on the departure towards the limit (no training) | threshold tuned on the tune slice at 1.0 false alarm / machine / day |
 | channel 2 | **real-reject trees** (`realtarget.py` "real"): gradient-boosted trees taught the quiet run-up to a new real reject cluster (no reject in the previous 500 units, 3+ in the next 200) | threshold tuned on the tune slice at 1.0 / machine / day |
-| alert | either channel raises (`combine.py`); 3 scores in a row over the threshold to raise, 60 quiet units to clear | pair (1.0 + 1.0) chosen on the tune slice for a total of 2.0 |
+| alert | either channel raises (`combine.py`); 3 scores in a row over the threshold to raise; an alarm steps down to a warning after 30 scores in a row under half its alarm line; 60 quiet units to clear | pair (1.0 + 1.0) chosen on the tune slice for a total of 2.0 |
 | limits | real `DPSCFTLimits.rpt` (P2/P4 OutputTarget, OutputTol per product, 528 products) | `load.limits()`; equal to the back-solved limits on all 127 product-signals in the data |
 
 Why this setup: CUSUM's alerts are followed by the most extra real rejects but come late; the real-reject trees
@@ -37,6 +37,28 @@ Checked and **not** used (each over seeds 0–4 on both exams):
   the same fixture, 70–80 % elsewhere), so most rejects are fixture / test rejects. Teaching the trees only those
   (or leaving bad parts out) warned before the 1st reject less often (−3 to −13 points) with no gain elsewhere:
   the current label is already mostly fixture rejects.
+
+## How an alarm lets go — the step-down (`stepdown.py`, from v2)
+
+Up to v1 an alarm was latched: it stayed up until the stream had 60 readings in a row under 0.8 x the warning
+line. CUSUM's warning line is low (0.26), so on the test slice an alarm stayed up a median of 138 readings after
+its score last touched the alarm line (p90 448; trees 213 / 1,025). From v2 an alarm **steps down to a warning**
+after 30 readings in a row under half its alarm line; the warning clears as before. (CUSUM itself forgets fast:
+once the fixture is back on centre it falls by at least 0.5 per reading.)
+
+A drift that comes back now raises a new alarm, which spends false-alarm budget, so each rule was compared with
+its own re-tuned thresholds, chosen on the tune slice exactly as combine.py chooses the pair (total 2.0). Rules
+tried: latched, 0.5 x alarm for 60 / 30 readings, 0.25 x alarm for 30. "0.5 x alarm, 30" warned before the
+first reject on the most new clusters on tune and was taken; its alarm lines rose to CUSUM 7.19 (from 5.58) and
+trees 0.380 (from 0.358); warning lines unchanged. Test slice, seed 0, scored once:
+
+| | alerts / machine / day | new clusters warned before 1st reject | new clusters caught | extra rejects | readings in alarm after the score fell back, median / p90 (CUSUM; trees) | time in alarm |
+|---|---|---|---|---|---|---|
+| latched (v1) | 1.56 | 27 % (11–42) | 56 % | +126 | 138 / 448; 213 / 1,025 | 100 % |
+| **step-down (v2)** | 1.63 | 31 % (14–44) | 55 % | +130 | **35 / 52; 36 / 71** | **27 %** |
+
+Catching is the same within the ranges (one or two clusters either way); alarms let go about 4x sooner. The
+seed tables below were measured with the latched rule (v1).
 
 ## Data
 
@@ -86,6 +108,7 @@ python verify.py --machines ""       # all machines
 python freeze.py                     # save the frozen pair -> out/model_pair_all_s0.joblib
 python risk.py                       # risk curves + error-type test -> out/risk_all_s0.joblib
 python reasons.py                    # normal values for the reasons -> out/reasons_ref.json, + test check
+python stepdown.py --test none 0.5,30   # alarm step-down rules, each re-tuned (table above)
 python verify.py --model out/model_pair_all_s0.joblib   # the same check for the frozen pair
 python seeds.py --summary            # the table above
 python leadtime.py                   # WP1's early-warning test
@@ -140,7 +163,7 @@ both far better than the plant-wide mix, 1.76), so the alert shows the mix.
 Everything the live engine needs ships as one versioned folder, built by `python export.py`:
 
 ```
-out/wp2_drift_v1/
+out/wp2_drift_v2/
   model.joblib    ~1 MB; plain Python / numpy / scikit-learn objects only (loads without this repo's code):
                   CUSUM lines, the 250 real-reject trees and their lines, alarm / clear rules, risk curves and
                   band, reasons' normal values and rules, failure-mix settings, the P2/P4 limits snapshot
@@ -156,13 +179,15 @@ python scorer.py verify [--machines ""]              # sha256 check + live == of
 ```
 
 The engine that runs it is `live.Live` with features.py, load.prepare, detectors, risk.py and reasons.py; it
-refuses a package built with other feature, reason, failure-mix, risk-band or clear rules than the code.
+refuses a package built with other feature, reason, failure-mix, risk-band, clear or step-down rules than the
+code (so v1, latched, no longer loads with this code; rebuild it with `STEP_DOWN = None` to use it).
 
 Order for the release: finish model changes -> retrain (freeze.py, risk.py, reasons.py; for the shipped model
 refit on all data, as WP1 does with its model B) -> `python export.py --version wp2_drift_vN` -> `scorer.py
 verify` -> move the package and the engine code into sensata2026 (`irfan_study`, its Docker setup).
 
-v1 = the frozen setup above, fitted to 2026-07-02 (not yet refit on all data). On all machines of the test slice
+v1 = the frozen setup above with latched alarms; v2 = the same trees with the alarm step-down and its re-tuned
+alarm lines. Both fitted to 2026-07-02 (not yet refit on all data). On all machines of the test slice
 `scorer.py verify` passes all 6 checks.
 
 ## Limits — read before relying on it

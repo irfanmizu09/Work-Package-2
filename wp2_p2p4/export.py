@@ -19,6 +19,7 @@ Rebuild after any retrain (freeze.py -> risk.py -> reasons.py -> export.py). The
 """
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import platform
@@ -63,13 +64,14 @@ def build(version=VERSION):
     ref = rs.reference()
     lim = load.limits()
     feat_engine = {k: getattr(fx, k) for k in ("WARM", "K_CUSUM", "CUSUM_CAP", "FREEZE_MAX", "GAP_H", "RELEARN")}
-    clear_n = dt.PairTracker.__init__.__defaults__[-1]
+    clear_n = inspect.signature(dt.PairTracker).parameters["clear_n"].default
     pkg = {
         "version": version, "created": datetime.now().isoformat(timespec="seconds"),
         "what": "P2/P4 output drift early warning per (machine, device, fixture, signal): CUSUM OR real-reject trees",
         "feats": list(fx.FEATS), "feature_engine": feat_engine,
         "cusum": dict(pair["cusum"]), "trees_model": pair["model"], "trees": dict(pair["trees"]),
         "trees_warm_gate": 0.34, "persist": pair["persist"], "clear_n": clear_n,
+        "step_down": list(dt.STEP_DOWN) if dt.STEP_DOWN else None,
         "budget": pair["budget"], "budgets": pair["budgets"],
         "risk": {"iso_quiet": rsk["risk"].iso_quiet, "iso_busy": rsk["risk"].iso_busy, "band": rsk["band"],
                  "horizon": rsk["horizon"], "cluster": rsk["cluster"], "split_feature": "rej_w200"},

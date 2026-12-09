@@ -21,6 +21,12 @@ from features import FEATS
 
 FI = {f: i for i, f in enumerate(FEATS)}
 KEY = ["equipmentid", "deviceid", "fixture", "signal"]
+# Alarm step-down: (fraction of the alarm line, readings). An alarm steps down to a warning after that many
+# readings in a row under fraction x alarm line, so an alarm does not stay up long after the score fell back.
+# None = alarm latched until the stream is quiet (the rule up to wp2_drift_v1). Trackers read this when built.
+# (0.5, 30) chosen on the tune slice with thresholds re-tuned for it (stepdown.py, docs/MODEL_CARD.md).
+STEP_DOWN = (0.5, 30)
+_DEF = object()
 
 
 class CountRule:
@@ -69,10 +75,12 @@ class Trained:
 
 class AlarmTracker:
     """Per key: ok -> warning -> alarm. Raise after `persist` consecutive scores over the threshold;
-    clear after `clear_n` consecutive scores under 80 % of the warning threshold (alarm is latched)."""
+    clear after `clear_n` consecutive scores under 80 % of the warning threshold. step_down (f, n): an alarm
+    steps down to a warning after n consecutive scores under f x alarm threshold (None: alarm latched)."""
 
-    def __init__(self, warn, alarm, persist=3, clear_n=60):
+    def __init__(self, warn, alarm, persist=3, clear_n=60, step_down=_DEF):
         self.warn, self.alarm, self.persist, self.clear_n = warn, alarm, persist, clear_n
+        self.step_down = STEP_DOWN if step_down is _DEF else step_down
         self.st = {}
 
     def reset(self, key):
@@ -82,13 +90,15 @@ class AlarmTracker:
         return self.st.get(key, {"level": "ok"})["level"]
 
     def update(self, key, score):
-        s = self.st.setdefault(key, {"level": "ok", "hi": 0, "wa": 0, "lo": 0})
+        s = self.st.setdefault(key, {"level": "ok", "hi": 0, "wa": 0, "lo": 0, "dn": 0})
         hi = score >= self.alarm
         wa = self.warn is not None and score >= self.warn
         s["hi"] = s["hi"] + 1 if hi else 0
         s["wa"] = s["wa"] + 1 if (wa or hi) else 0
         low_thr = (self.warn if self.warn is not None else self.alarm) * 0.8
         s["lo"] = s["lo"] + 1 if score < low_thr else 0
+        sd = self.step_down
+        s["dn"] = s["dn"] + 1 if sd is not None and score < sd[0] * self.alarm else 0
         prev = s["level"]
         if s["hi"] >= self.persist:
             s["level"] = "alarm"
@@ -96,6 +106,8 @@ class AlarmTracker:
             s["level"] = "warning"
         elif s["lo"] >= self.clear_n and prev != "ok":
             s["level"] = "ok"
+        elif prev == "alarm" and sd is not None and s["dn"] >= sd[1]:
+            s["level"] = "warning"
         return None if s["level"] == prev else (prev, s["level"])
 
 
@@ -124,10 +136,11 @@ class PairTracker:
     update returns (previous, new) when that combined level changes."""
     RANK = {"ok": 0, "warning": 1, "alarm": 2}
 
-    def __init__(self, det, persist=3, clear_n=60):
+    def __init__(self, det, persist=3, clear_n=60, step_down=_DEF):
         self.det = det
-        self.tr = [AlarmTracker(c.thresholds.get("warn"), c.thresholds["alarm"], persist, clear_n)
+        self.tr = [AlarmTracker(c.thresholds.get("warn"), c.thresholds["alarm"], persist, clear_n, step_down)
                    for c in det.channels]
+        self.step_down = self.tr[0].step_down
         self.st = {}
 
     def reset(self, key):
@@ -150,13 +163,14 @@ class PairTracker:
         return None if new == prev else (prev, new)
 
 
-def alarm_events(meta, scores, thresholds, persist=3, clear_n=60, resets=None, reset_times=None):
+def alarm_events(meta, scores, thresholds, persist=3, clear_n=60, resets=None, reset_times=None, step_down=_DEF):
     """Run the tracker over meta (time order). Returns level changes and each row's level.
     resets: bool per row (features.replay meta.recal) - the stream was recalibrated just before this row:
     an open warning / alarm closes (event to "ok", reason "recalibrated") and the tracker restarts.
     reset_times (meta.recal_time): the closing event carries the recalibration's own time, not the row's
     (after a relearn the next scored row can be hours later). With resets the events get a `reason` column."""
-    tr = AlarmTracker(thresholds.get("warn"), thresholds["alarm"], persist=persist, clear_n=clear_n)
+    tr = AlarmTracker(thresholds.get("warn"), thresholds["alarm"], persist=persist, clear_n=clear_n,
+                      step_down=step_down)
     keys = list(zip(*(meta[k].to_numpy() for k in KEY)))
     t = meta.testtime.to_numpy()
     rt = t if reset_times is None else np.asarray(reset_times, dtype=t.dtype)
@@ -189,7 +203,7 @@ def key_groups(meta):
     return [(k, idx[np.argsort(t[idx], kind="stable")]) for k, idx in g.items()]
 
 
-def _segment(key, idx, s, t, warn, alarm, low, persist, clear_n, ev, tag):
+def _segment(key, idx, s, t, warn, alarm, low, persist, clear_n, ev, tag, step_down=None):
     """Tracker events of one key over one stretch of rows that starts at "ok"; returns the final level."""
     hi = s >= alarm
     wa = hi | (s >= warn) if warn is not None else hi
@@ -198,6 +212,7 @@ def _segment(key, idx, s, t, warn, alarm, low, persist, clear_n, ev, tag):
     A = np.flatnonzero(_run(hi) >= persist)
     W = np.flatnonzero(_run(wa) >= persist)
     C = np.flatnonzero(_run(s < low) >= clear_n)
+    D = np.flatnonzero(_run(s < step_down[0] * alarm) >= step_down[1]) if step_down else np.zeros(0, int)
     nxt = lambda arr, p: arr[k] if (k := np.searchsorted(arr, p)) < len(arr) else np.inf
     p, level = 0, "ok"
     while True:
@@ -212,21 +227,22 @@ def _segment(key, idx, s, t, warn, alarm, low, persist, clear_n, ev, tag):
                 break
             i, new = (int(a), "alarm") if a <= c else (int(c), "ok")
         else:
-            c = nxt(C, p)
-            if c == np.inf:
+            c, d = nxt(C, p), nxt(D, p)
+            if c == np.inf and d == np.inf:
                 break
-            i, new = int(c), "ok"
+            i, new = (int(c), "ok") if c <= d else (int(d), "warning")
         ev.append((t[idx[i]], *key, level, new, s[i], idx[i]) + tag)
         level, p = new, i + 1
     return level
 
 
 def alarm_events_fast(meta, scores, thresholds, persist=3, clear_n=60, groups=None, resets=None,
-                      reset_times=None):
+                      reset_times=None, step_down=_DEF):
     """Same events as alarm_events, but jumps from event to event with run lengths instead of
     stepping through every row (tuning runs the tracker hundreds of times). resets / reset_times as in
     alarm_events: each key's rows are cut at its resets and every stretch starts again at "ok"."""
     warn, alarm = thresholds.get("warn"), thresholds["alarm"]
+    step_down = STEP_DOWN if step_down is _DEF else step_down
     groups = groups if groups is not None else key_groups(meta)
     t = meta.testtime.to_numpy()
     rt = t if reset_times is None else np.asarray(reset_times, dtype=t.dtype)
@@ -241,7 +257,7 @@ def alarm_events_fast(meta, scores, thresholds, persist=3, clear_n=60, groups=No
         for a, b in zip(cuts[:-1], cuts[1:]):
             if a > 0 and level != "ok":                  # recalibrated with an alert open
                 ev.append((rt[idx[a]], *key, level, "ok", np.nan, idx[a], "recalibrated"))
-            level = _segment(key, idx[a:b], s[a:b], t, warn, alarm, low, persist, clear_n, ev, tag)
+            level = _segment(key, idx[a:b], s[a:b], t, warn, alarm, low, persist, clear_n, ev, tag, step_down)
     cols = ["testtime", *KEY, "from", "to", "score", "row"] + (["reason"] if resets is not None else [])
     out = pd.DataFrame(ev, columns=cols)
     return out.sort_values("row", kind="stable").reset_index(drop=True)
