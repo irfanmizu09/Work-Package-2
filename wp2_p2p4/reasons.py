@@ -2,9 +2,9 @@
 
 The 15 features are grouped into what an operator would recognise:
   shift      shifted from its own normal               d_s, d_m, d_l, abs_d_s, abs_d_m
-  trend      still moving towards the limit            trend, toward
+  trend      how it is moving (towards / away)         trend, toward
   cusum      small shift that keeps going (CUSUM)      cusum
-  limit      close to the limit                        headroom, eta_log, near_g
+  limit      room to the limit                         headroom, eta_log, near_g
   peers      different from the machine's other        near_diff, rej_diff (often: the OTHER fixtures of the
              fixtures                                  machine are near the limit / rejecting, this one not yet)
   rejects    rejects on this fixture lately            rej_w200
@@ -12,7 +12,7 @@ The 15 features are grouped into what an operator would recognise:
 
 Trees channel: each group in turn is set back to a NORMAL fixture's value (the median of the fit slice's quiet,
 healthy rows) and the drop in the trees' score is that group's share of the alert. The groups that carry most of
-the score are the reasons. Groups overlap (the trees use them together), so the falls do not add up to 100 %. No SHAP: one prediction per group, so it is cheap enough for every live alert and
+the score are the reasons, if their values really differ from normal (MEANINGFUL). Groups overlap (the trees use them together), so the falls do not add up to 100 %. No SHAP: one prediction per group, so it is cheap enough for every live alert and
 exactly repeatable offline (verify.py check 6).
 CUSUM channel: its score IS the CUSUM statistic (counted only when moving towards the limit), so its reason is
 that number and the shift behind it.
@@ -33,12 +33,18 @@ import load
 FI = {f: i for i, f in enumerate(fx.FEATS)}
 GROUPS = {
     "shift": (["d_s", "d_m", "d_l", "abs_d_s", "abs_d_m"], "shifted from its own normal"),
-    "trend": (["trend", "toward"], "still moving towards the limit"),
+    "trend": (["trend", "toward"], "how it is moving"),
     "cusum": (["cusum"], "small shift that keeps going (CUSUM)"),
-    "limit": (["headroom", "eta_log", "near_g"], "close to the limit"),
+    "limit": (["headroom", "eta_log", "near_g"], "room to the limit"),
     "peers": (["near_diff", "rej_diff"], "different from the machine's other fixtures"),
     "rejects": (["rej_w200"], "rejects on this fixture lately"),
 }
+# A group can only be a reason when the alert's values really differ from normal: by at least this much on
+# one of its features, in the feature's own units. Without it the trees' fine splits made "+0.0 %" a top reason.
+MEANINGFUL = {"d_s": 0.5, "d_m": 0.5, "d_l": 0.5, "abs_d_s": 0.5, "abs_d_m": 0.5,      # sigma
+              "trend": 0.1, "toward": 1.0,                                              # sigma / 100 units; side
+              "cusum": 0.5, "headroom": 0.05, "eta_log": 0.3, "near_g": 0.01,           # 5 % of tol; x2 units
+              "near_diff": 0.01, "rej_diff": 0.002, "rej_w200": 1.0}                    # share; reject rate; units
 REF = os.path.join(load.OUT, "reasons_ref.json")
 MIN_SHARE = 0.15          # a group is a reason when it carries at least this share of the trees' score
 TOP = 3
@@ -56,13 +62,14 @@ def value_text(g, f):
         return f"CUSUM {F['cusum']:.1f}"
     if g == "limit":
         eta = 10 ** F["eta_log"] - 1
-        return (f"{F['headroom'] * 100:.0f} % of tolerance left" +
-                (f", ~{eta:,.0f} units to the limit" if eta < 9e4 else "") +
+        return (f"{F['headroom'] * 100:.0f} % of tolerance left (a healthy fixture: 83 %)" +
+                (f", ~{eta:,.0f} units to the limit at its trend (a healthy fixture is not heading out)"
+                 if eta < 9e4 else ", not heading out") +
                 (f", {F['near_g']:.0%} of recent units at 80-100 %" if F["near_g"] >= 0.005 else ""))
     if g == "peers":
         nd, rd = F["near_diff"], F["rej_diff"]
-        part = lambda x, what: (f"this fixture {x:+.1%} {what}" if x >= 0 else
-                                f"the other fixtures {-x:+.1%} {what}")
+        part = lambda x, what: (f"this fixture {x:.1%} {what}" if x >= 0 else
+                                f"the other fixtures {-x:.1%} {what}")
         return f"{part(nd, 'more units near the limit')}, {part(rd, 'more rejects')} (same machine and device)"
     if g == "rejects":
         return f"{F['rej_w200']:.0f} rejects in the last 200 units"
@@ -88,8 +95,14 @@ def reference(refresh=False):
     return ref
 
 
+def differs(g, f, ref):
+    """True when the group's values are really away from normal (MEANINGFUL)."""
+    return any(abs(f[FI[c]] - ref[FI[c]]) >= MEANINGFUL[c] for c in GROUPS[g][0])
+
+
 def trees_shares(trees, f, ref):
-    """{group: share of the trees' score that goes away when the group is set to normal}."""
+    """{group: share of the trees' score that goes away when the group is set to normal}; 0 for a group whose
+    values are not really away from normal."""
     f = np.asarray(f, float)
     X = np.repeat(f[None, :], len(GROUPS) + 1, axis=0)
     for j, (cols, _) in enumerate(GROUPS.values(), start=1):
@@ -98,7 +111,8 @@ def trees_shares(trees, f, ref):
     s = trees.scores(X)
     if s[0] <= 0:
         return {g: 0.0 for g in GROUPS}
-    return {g: float(max(0.0, (s[0] - s[j]) / s[0])) for j, g in enumerate(GROUPS, start=1)}
+    return {g: float(max(0.0, (s[0] - s[j]) / s[0])) if differs(g, f, ref) else 0.0
+            for j, g in enumerate(GROUPS, start=1)}
 
 
 def explain(det, f, channels, ref):
@@ -107,6 +121,8 @@ def explain(det, f, channels, ref):
     names = channels or []
     if "trees" in names and getattr(det, "kind", "") == "pair" and ref is not None:
         sh = trees_shares(det.channels[1], f, ref)
+        if "cusum" in names:              # the CUSUM line below already says it
+            sh["cusum"] = 0.0
         top = [g for g in sorted(sh, key=lambda g: -sh[g]) if sh[g] >= MIN_SHARE][:TOP]
         for g in top:
             out.append((f"{g} {sh[g]:.0%}", f"{GROUPS[g][1]}: {value_text(g, f)} "

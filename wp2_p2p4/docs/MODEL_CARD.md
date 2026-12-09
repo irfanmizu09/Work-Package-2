@@ -105,14 +105,19 @@ trees") and a score where 1 = that channel's alarm threshold.
 Each alert also carries three things, all checked on the test slice before they were shown:
 
 - **Why** (`reasons.py`): the inputs are grouped into what an operator recognises (shifted from its own normal,
-  moving towards the limit, CUSUM, close to the limit, different from the machine's other fixtures, recent
+  how it is moving, CUSUM, room to the limit, different from the machine's other fixtures, recent
   rejects). For the trees, each group in turn is set back to a healthy fixture's value (median of the fit slice's
   healthy rows) and the fall in the trees' score is that group's weight; groups taking 15 % or more are listed,
   up to 3. For CUSUM the reason is its own statistic, with its warning and alarm lines, and the shift behind it.
-  On the test slice's 1,236 trees alerts, setting the top reason alone back to normal drops the score below the
-  warning line in 56 % of them. Top reasons there: different from the machine's other fixtures 604 (in 89 % of
-  them the OTHER fixtures of the machine have more units near the limit or more rejects, this one not yet), close
-  to the limit 453, moving towards the limit 90, several small departures 62, shifted from its own normal 19.
+  A group only counts when its values really differ from normal (at least 0.5 σ of shift, 5 % of tolerance,
+  1 reject, 0.2 points of reject rate, ...): without that rule the trees' fine splits made "+0.0 %" a top reason.
+  The CUSUM group is not repeated for the trees when the CUSUM channel already says it. On the test slice's 1,236
+  trees alerts, setting the top reason alone back to normal drops the score below the warning line in 34 % of
+  them. Top reasons there: room to the limit 543 (75 % of them on course for the limit at their trend, where a
+  healthy fixture is not heading out; 50 % with at least 5 points less room than a healthy fixture's 83 %), no
+  single cause 366, how it is moving 205, different from the machine's other fixtures 92, CUSUM 22, recent
+  rejects 6, shifted from its own normal 2. So many trees alerts rest on several moderate signs together, and
+  the message says so.
 
 - **The fixture's recent failures**: how many of its last 500 first passes failed, and with what (P2 output, P4
   output, leak, pressure, ATMOS, serial code / grading, other). When more than half are leak / pressure, the alert
