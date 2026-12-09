@@ -55,7 +55,8 @@ LOW = {"headroom": (0.53, "room left to the limit", ""),
 def models():
     """Saved models (freeze.py: the frozen pair; alerts.py --train: injected-drift trees), the frozen pair
     first, then newest first."""
-    ps = sorted(glob.glob(os.path.join(load.OUT, "model_*.joblib")), key=os.path.getmtime, reverse=True)
+    ps = sorted(glob.glob(os.path.join(load.OUT, "model_*.joblib")) +
+                glob.glob(os.path.join(load.OUT, "wp2_drift_v*", "model.joblib")), key=os.path.getmtime, reverse=True)
     return sorted(ps, key=lambda p: not os.path.basename(p).startswith("model_pair_"))
 
 
@@ -64,6 +65,8 @@ def detector(path=None):
     exists, else the defaults."""
     if path:
         art = joblib.load(path)
+        if str(art.get("version", "")).startswith("wp2_drift"):
+            return package(art)
         if art.get("kind") == "pair":
             b = art["budgets"]
             det = dt.Pair(art["model"], art["cusum"], art["trees"])
@@ -84,6 +87,30 @@ def detector(path=None):
             th = row["thresholds"]
             break
     return dt.Cusum(**th), 3, "CUSUM (no training)"
+
+
+def package(art):
+    """The exported model (export.py, out/wp2_drift_v*/model.joblib) as (detector, persist, description).
+    Refuses to run when this code's rules differ from the ones the package was built with."""
+    eng = {k: getattr(fx, k) for k in art["feature_engine"]}
+    want = {"features": (list(fx.FEATS), art["feats"]), "feature engine": (eng, art["feature_engine"]),
+            "reason rules": (dict(rs_.MEANINGFUL), art["reasons"]["meaningful"]),
+            "reason groups": ({g: list(c) for g, (c, _) in rs_.GROUPS.items()}, art["reasons"]["groups"]),
+            "failure types": (list(rk_.TYPES), art["mix"]["types"]),
+            "mix windows": ((rk_.W_LONG, rk_.W_SHORT), (art["mix"]["w_long"], art["mix"]["w_short"])),
+            "risk band": (rk_.BAND, art["risk"]["band"]),
+            "clear rule": (dt.PairTracker.__init__.__defaults__[-1], art["clear_n"])}
+    bad = [k for k, (code, pkg) in want.items() if code != pkg]
+    if bad:
+        raise ValueError(f"{art['version']} was built with other rules than this code: {', '.join(bad)}")
+    det = dt.Pair(art["trees_model"], art["cusum"], art["trees"])
+    det.risk = rk_.Risk(art["risk"]["iso_quiet"], art["risk"]["iso_busy"], None, None)
+    det.reasons_ref = np.asarray(art["reasons"]["normal"], float)
+    det.limits = pd.DataFrame(art["limits"])
+    det.version = art["version"]
+    b = art["budgets"]
+    return det, art["persist"], (f"{art['version']}: CUSUM OR real-reject trees (CUSUM at {b['cusum']}, trees at "
+                                 f"{b['trees']}, total {art['budget']} alerts / machine / day; with risk band)")
 
 
 # ------------------------------------------------------------------ raw data
@@ -134,7 +161,8 @@ def coerce(raw, rows):
 class Live:
     def __init__(self, det, persist=3, lim=None, report_from=None, group_min=3, keep_units=3000):
         self.det, self.persist = det, persist
-        self.lim = load.limits() if lim is None else lim
+        self.lim = (getattr(det, "limits", None) if lim is None else lim)
+        self.lim = load.limits() if self.lim is None else self.lim
         self.fe = fx.FeatureEngine()
         self.pair = getattr(det, "kind", "") == "pair"
         self.rk = getattr(det, "risk", None) if self.pair else None

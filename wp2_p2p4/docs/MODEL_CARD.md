@@ -135,6 +135,36 @@ fixture's reject mix over 500 / 50 units, predicting the next failure's type). O
 than simply showing the fixture's own recent mix (log loss 1.42 vs 1.41 on every unit, 1.27 vs 1.30 at alerts;
 both far better than the plant-wide mix, 1.76), so the alert shows the mix.
 
+## The package (`export.py`, `scorer.py`)
+
+Everything the live engine needs ships as one versioned folder, built by `python export.py`:
+
+```
+out/wp2_drift_v1/
+  model.joblib    ~1 MB; plain Python / numpy / scikit-learn objects only (loads without this repo's code):
+                  CUSUM lines, the 250 real-reject trees and their lines, alarm / clear rules, risk curves and
+                  band, reasons' normal values and rules, failure-mix settings, the P2/P4 limits snapshot
+  spec.json       the same settings for people, input columns, training window, sha256 of model.joblib and of
+                  the code files it was built with
+  model_card.md   this card at export time
+```
+
+```
+python scorer.py info                                # what is in it, and whether the file is intact
+python scorer.py score rows.parquet alerts.csv       # raw tester rows -> alert table (no serial numbers)
+python scorer.py verify [--machines ""]              # sha256 check + live == offline on the package
+```
+
+The engine that runs it is `live.Live` with features.py, load.prepare, detectors, risk.py and reasons.py; it
+refuses a package built with other feature, reason, failure-mix, risk-band or clear rules than the code.
+
+Order for the release: finish model changes -> retrain (freeze.py, risk.py, reasons.py; for the shipped model
+refit on all data, as WP1 does with its model B) -> `python export.py --version wp2_drift_vN` -> `scorer.py
+verify` -> move the package and the engine code into sensata2026 (`irfan_study`, its Docker setup).
+
+v1 = the frozen setup above, fitted to 2026-07-02 (not yet refit on all data). On all machines of the test slice
+`scorer.py verify` passes all 6 checks.
+
 ## Limits — read before relying on it
 
 - **One test window.** All results rest on 3 weeks (Jul 23 – Aug 12) and 55 new clusters. Re-test on a newer
