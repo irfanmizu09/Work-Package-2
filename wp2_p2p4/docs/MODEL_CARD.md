@@ -38,6 +38,18 @@ Checked and **not** used (each over seeds 0–4 on both exams):
   (or leaving bad parts out) warned before the 1st reject less often (−3 to −13 points) with no gain elsewhere:
   the current label is already mostly fixture rejects.
 
+Checked, **promising but not adopted yet** (seed 0 only, `sigextra.py`):
+- Applied test pressure (4 inputs: its departure from the stream's own centre, against the machine's other
+  fixtures, and how unsteady it is) and the fixture's other output signal for the same unit (6 inputs: shift,
+  CUSUM, room to the limit, share near the limit). Same label, fit rows and tuning as the frozen trees; paired
+  with CUSUM as combine.py. On tune, both together warned before the 1st reject on 45 % of new clusters vs 34 %
+  (pressure alone 40 %, other signal alone 40 %); the trees put ~40 % of their splits on the new inputs. On the
+  test slice (scored once, 55 new clusters, ~1.64 alerts / machine / day): before the 1st reject **40 % vs 31 %**,
+  caught 58 % vs 55 %, but extra rejects after alerts **+85 vs +130** (lift 1.24 vs 1.42). On WP1's floor-rule
+  test (real data) the version alerted less (1.24 vs 1.63 / machine / day) and came first less often (17.7 % vs
+  20.2 %, 4.5 h vs 6.5 h earlier). Earlier on new clusters but less sharp, and not better on WP1's test: kept as a
+  candidate for the retrain on a newer export, not shipped.
+
 ## How an alarm lets go — the step-down (`stepdown.py`, from v2)
 
 Up to v1 an alarm was latched: it stayed up until the stream had 60 readings in a row under 0.8 x the warning
