@@ -70,7 +70,8 @@ class Trained:
     def scores(self, F):
         if len(F) == 0:
             return np.zeros(0)
-        return self.model.predict_proba(F)[:, 1] * (F[:, FI["warm"]] >= 0.34)
+        X = F[:, :self.model.n_features_in_]          # 15 features (up to v2) or 15 + 10 extras (extras.py)
+        return self.model.predict_proba(X)[:, 1] * (F[:, FI["warm"]] >= 0.34)
 
 
 class AlarmTracker:

@@ -15,6 +15,7 @@ import numpy as np
 
 import combine as cb
 import detectors as dt
+import extras as xt
 import evaluate as ev
 import features as fx
 import leadtime as lt
@@ -28,6 +29,7 @@ def freeze(total=TOTAL, seed=0):
     t0 = time.time()
     bc, br = lt.combine_pairs(seed)[total]
     meta, F, eps, rj, tag = ev.build(None, seed)
+    F = xt.full(meta, F, tag)                  # + pressure and the other signal (extras.py, from v3)
     sl, ok = ev.slices(meta)
     fit, tu = (sl == "fit") & ok, (sl == "tune") & ok
     yr, use = rt.real_labels(meta)
@@ -36,7 +38,7 @@ def freeze(total=TOTAL, seed=0):
     th_c = ev.tune(sctu, dt.Cusum().scores(F[tu]), bc, 10 * bc, PERSIST)
     th_r = ev.tune(sctu, model.scores(F[tu]), br, 10 * br, PERSIST)
     path = os.path.join(load.OUT, f"model_pair_{tag}.joblib")
-    joblib.dump({"kind": "pair", "feats": fx.FEATS, "model": model.model, "cusum": th_c, "trees": th_r,
+    joblib.dump({"kind": "pair", "feats": xt.FEATS_ALL, "model": model.model, "cusum": th_c, "trees": th_r,
                  "persist": PERSIST, "step_down": dt.STEP_DOWN, "budget": total, "budgets": {"cusum": bc, "trees": br}, "trained_on": tag,
                  "fit_rows": n, "fit_positives": npos, "fit_to": str(ev.T_TUNE)}, path)
     print(f"real-reject trees: {npos:,} positives / {n:,} rows; CUSUM {th_c} at {bc}, trees {th_r} at {br} "

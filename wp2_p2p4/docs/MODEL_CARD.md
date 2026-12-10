@@ -17,7 +17,7 @@ It never uses a unit's own result to warn about that unit. Every input comes fro
 
 | part | what it is | setting |
 |---|---|---|
-| inputs | 15 streaming features per stream (`features.py`): short / medium / long departure from the fixture's own centre, trend, CUSUM, room left to the limit, units to the limit, share near the limit, recent rejects; the machine-wide move is removed | own centre warms up over 120 units; restarts after 12 h idle or a recalibration |
+| inputs | 15 streaming features per stream (`features.py`): short / medium / long departure from the fixture's own centre, trend, CUSUM, room left to the limit, units to the limit, share near the limit, recent rejects; the machine-wide move is removed. **From v3 the trees also get 10 more** (`extras.py`): the applied test pressure of that step (departure from its own normal, against the machine's other fixtures, how unsteady) and the same unit's other output signal (P4 for a P2 stream and the reverse: shift, CUSUM, room to the limit, share near the limit) | own centre warms up over 120 units; restarts after 12 h idle or a recalibration; pressure centre over its first 120 units |
 | channel 1 | **CUSUM** on the departure towards the limit (no training) | threshold tuned on the tune slice at 1.0 false alarm / machine / day |
 | channel 2 | **real-reject trees** (`realtarget.py` "real"): gradient-boosted trees taught the quiet run-up to a new real reject cluster (no reject in the previous 500 units, 3+ in the next 200) | threshold tuned on the tune slice at 1.0 / machine / day |
 | alert | either channel raises (`combine.py`); 3 scores in a row over the threshold to raise; an alarm steps down to a warning after 30 scores in a row under half its alarm line; 60 quiet units to clear | pair (1.0 + 1.0) chosen on the tune slice for a total of 2.0 |
@@ -38,7 +38,7 @@ Checked and **not** used (each over seeds 0–4 on both exams):
   (or leaving bad parts out) warned before the 1st reject less often (−3 to −13 points) with no gain elsewhere:
   the current label is already mostly fixture rejects.
 
-Checked, **promising but not adopted yet** (seed 0 only, `sigextra.py`):
+**Adopted in v3** (seed 0 only, `sigextra.py`; chosen by the user knowing the trade-off below):
 - Applied test pressure (4 inputs: its departure from the stream's own centre, against the machine's other
   fixtures, and how unsteady it is) and the fixture's other output signal for the same unit (6 inputs: shift,
   CUSUM, room to the limit, share near the limit). Same label, fit rows and tuning as the frozen trees; paired
@@ -47,8 +47,8 @@ Checked, **promising but not adopted yet** (seed 0 only, `sigextra.py`):
   test slice (scored once, 55 new clusters, ~1.64 alerts / machine / day): before the 1st reject **40 % vs 31 %**,
   caught 58 % vs 55 %, but extra rejects after alerts **+85 vs +130** (lift 1.24 vs 1.42). On WP1's floor-rule
   test (real data) the version alerted less (1.24 vs 1.63 / machine / day) and came first less often (17.7 % vs
-  20.2 %, 4.5 h vs 6.5 h earlier). Earlier on new clusters but less sharp, and not better on WP1's test: kept as a
-  candidate for the retrain on a newer export, not shipped.
+  20.2 %, 4.5 h vs 6.5 h earlier). Earlier on new clusters but less sharp, and not better on WP1's test. Re-check
+  it on a newer export (and the P1 / P3 / P5 leak rates in WP1's raw export, not yet tried).
 
 ## How an alarm lets go — the step-down (`stepdown.py`, from v2)
 
@@ -141,18 +141,17 @@ Each alert also carries three things, all checked on the test slice before they 
 
 - **Why** (`reasons.py`): the inputs are grouped into what an operator recognises (shifted from its own normal,
   how it is moving, CUSUM, room to the limit, different from the machine's other fixtures, recent
-  rejects). For the trees, each group in turn is set back to a healthy fixture's value (median of the fit slice's
+  rejects; from v3 also test pressure unlike its normal, and the fixture's other signal). For the trees, each group in turn is set back to a healthy fixture's value (median of the fit slice's
   healthy rows) and the fall in the trees' score is that group's weight; groups taking 15 % or more are listed,
   up to 3. For CUSUM the reason is its own statistic, with its warning and alarm lines, and the shift behind it.
   A group only counts when its values really differ from normal (at least 0.5 σ of shift, 5 % of tolerance,
   1 reject, 0.2 points of reject rate, ...): without that rule the trees' fine splits made "+0.0 %" a top reason.
-  The CUSUM group is not repeated for the trees when the CUSUM channel already says it. On the test slice's 1,236
-  trees alerts, setting the top reason alone back to normal drops the score below the warning line in 34 % of
-  them. Top reasons there: room to the limit 543 (75 % of them on course for the limit at their trend, where a
-  healthy fixture is not heading out; 50 % with at least 5 points less room than a healthy fixture's 83 %), no
-  single cause 366, how it is moving 205, different from the machine's other fixtures 92, CUSUM 22, recent
-  rejects 6, shifted from its own normal 2. So many trees alerts rest on several moderate signs together, and
-  the message says so.
+  The CUSUM group is not repeated for the trees when the CUSUM channel already says it. v3, on the test slice's
+  1,178 trees alerts: setting the top reason alone back to normal drops the score below the warning line in 35 % of
+  them. Top reasons: room to the limit 414, no single cause 324, **the fixture's other signal 234, test pressure
+  101**, different from the machine's other fixtures 78, how it is moving 19, recent rejects 7, shifted 1. (v2:
+  room to the limit 543, no single cause 366, how it is moving 205, others 92.) So many trees alerts rest on
+  several moderate signs together, and the message says so.
 
 - **The fixture's recent failures**: how many of its last 500 first passes failed, and with what (P2 output, P4
   output, leak, pressure, ATMOS, serial code / grading, other). When more than half are leak / pressure, the alert
@@ -162,8 +161,9 @@ Each alert also carries three things, all checked on the test slice before they 
   stream in the next 200 units (isotonic on the tune slice, one curve for quiet streams and one for streams
   already rejecting, as WP1's calibration). Shown as a band, **low** or **raised** (>= 5 %), not as a promise:
   on the test weeks the percentages ran about 2x low (said 1.8 %, saw 4.0 %; said 10.9 %, saw 17 %), and no unit
-  went above about 20 %. At the pair's 1,569 test alerts: raised band 164 alerts, 7.9 % followed by a cluster;
-  low band 1,405 alerts, 0.8 %. Brier 0.0187 against 0.0195 for the base rate.
+  went above about 20 % (v2 numbers). v3, at the pair's 1,498 test alerts: raised band 121 alerts, about 5.8 %
+  followed by a cluster; low band 1,377 alerts, 0.8 %. Brier 0.0186 against 0.0195 for the base rate (v2: raised
+  164 alerts, 7.9 %; Brier 0.0187).
 
 Checked and not used: a trained **error-type model** (HistGradientBoosting on the 15 features, the signal and the
 fixture's reject mix over 500 / 50 units, predicting the next failure's type). On the test slice it was no better
@@ -175,9 +175,10 @@ both far better than the plant-wide mix, 1.76), so the alert shows the mix.
 Everything the live engine needs ships as one versioned folder, built by `python export.py`:
 
 ```
-out/wp2_drift_v2/
+out/wp2_drift_v3/
   model.joblib    ~1 MB; plain Python / numpy / scikit-learn objects only (loads without this repo's code):
-                  CUSUM lines, the 250 real-reject trees and their lines, alarm / clear rules, risk curves and
+                  CUSUM lines, the 250 real-reject trees (25 inputs) and their lines, the extra inputs' settings,
+                  alarm / clear rules, risk curves and
                   band, reasons' normal values and rules, failure-mix settings, the P2/P4 limits snapshot
   spec.json       the same settings for people, input columns, training window, sha256 of model.joblib and of
                   the code files it was built with
@@ -190,16 +191,17 @@ python scorer.py score rows.parquet alerts.csv       # raw tester rows -> alert 
 python scorer.py verify [--machines ""]              # sha256 check + live == offline on the package
 ```
 
-The engine that runs it is `live.Live` with features.py, load.prepare, detectors, risk.py and reasons.py; it
-refuses a package built with other feature, reason, failure-mix, risk-band, clear or step-down rules than the
-code (so v1, latched, no longer loads with this code; rebuild it with `STEP_DOWN = None` to use it).
+The engine that runs it is `live.Live` with features.py, extras.py, load.prepare, detectors, risk.py and
+reasons.py; it refuses a package built with other feature, extra-input, reason, failure-mix, risk-band, clear or
+step-down rules than the code (so v1, latched, no longer loads with this code; rebuild it with `STEP_DOWN = None` to use it).
 
 Order for the release: finish model changes -> retrain (freeze.py, risk.py, reasons.py; for the shipped model
 refit on all data, as WP1 does with its model B) -> `python export.py --version wp2_drift_vN` -> `scorer.py
 verify` -> move the package and the engine code into sensata2026 (`irfan_study`, its Docker setup).
 
 v1 = the frozen setup above with latched alarms; v2 = the same trees with the alarm step-down and its re-tuned
-alarm lines. Both fitted to 2026-07-02 (not yet refit on all data). On all machines of the test slice
+alarm lines; v3 = v2 with the trees retrained on 25 inputs (pressure and the other signal), trees lines 0.000233 /
+0.183. All fitted to 2026-07-02 (not yet refit on all data). The seed tables and WP1 comparison above are v1. On all machines of the test slice
 `scorer.py verify` passes all 6 checks.
 
 ## Limits — read before relying on it

@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 import detectors as dt
+import extras as xt
 import features as fx
 import load
 import reasons as rs_
@@ -94,7 +95,9 @@ def package(art):
     """The exported model (export.py, out/wp2_drift_v*/model.joblib) as (detector, persist, description).
     Refuses to run when this code's rules differ from the ones the package was built with."""
     eng = {k: getattr(fx, k) for k in art["feature_engine"]}
-    want = {"features": (list(fx.FEATS), art["feats"]), "feature engine": (eng, art["feature_engine"]),
+    feats = list(xt.FEATS_ALL) if len(art["feats"]) > len(fx.FEATS) else list(fx.FEATS)
+    want = {"features": (feats, art["feats"]), "feature engine": (eng, art["feature_engine"]),
+            "extra inputs engine": (xt.ENGINE if feats != list(fx.FEATS) else None, art.get("extra_engine")),
             "reason rules": (dict(rs_.MEANINGFUL), art["reasons"]["meaningful"]),
             "reason groups": ({g: list(c) for g, (c, _) in rs_.GROUPS.items()}, art["reasons"]["groups"]),
             "failure types": (list(rk_.TYPES), art["mix"]["types"]),
@@ -166,6 +169,8 @@ class Live:
         self.lim = (getattr(det, "limits", None) if lim is None else lim)
         self.lim = load.limits() if self.lim is None else self.lim
         self.fe = fx.FeatureEngine()
+        self.xs = xt.ExtraState()     # the trees' pressure / other-signal inputs (extras.py)
+        self.record = None            # verify.py: {stream key: [(t, 25 inputs)]} when set to {}
         self.pair = getattr(det, "kind", "") == "pair"
         self.rk = getattr(det, "risk", None) if self.pair else None
         self.mix = rk_.MixTracker()   # fixture -> its reject mix over the last 500 / 50 first passes
@@ -312,7 +317,8 @@ class Live:
         p = p.sort_values(["testtime", "equipmentid", "fixture"], kind="stable")
         t = p.testtime.to_numpy().astype("datetime64[ns]").astype("int64")
         col = {k: p[k].to_numpy() for k in ("serialno", "equipmentid", "deviceid", "fixture", "status")}
-        sv = {s: [p[c].to_numpy() for c in (f"v_{s}", f"kind_{s}", f"band_ok_{s}", f"output_{s}", f"error_{s}")]
+        sv = {s: [p[c].to_numpy() for c in (f"v_{s}", f"kind_{s}", f"band_ok_{s}", f"output_{s}", f"error_{s}",
+                                            f"press_{s}")]
               for s in load.SIGNALS}
         typ = rk_.fail_type(p.status)
         todo, F = [], []
@@ -322,8 +328,9 @@ class Live:
                 todo.append(("recal", r, self.fe.recal(*r[1:5])))
             mix = self.mix.update((int(col["equipmentid"][i]), str(col["deviceid"][i]), int(col["fixture"][i])),
                                   int(typ[i]))
+            items = []
             for s in load.SIGNALS:
-                v, kind, bo, o, e = (a[i] for a in sv[s])
+                v, kind, bo, o, e, pr = (a[i] for a in sv[s])
                 if v != v:
                     continue
                 key = (int(col["equipmentid"][i]), str(col["deviceid"][i]), int(col["fixture"][i]), s)
@@ -332,10 +339,16 @@ class Live:
                 out = self.fe.update(key[0], key[1], key[2], s, float(v), kind == "out_of_band", t[i])
                 todo.append((key, t[i], None if out is None else out[1], bool(bo), unit, mix))
                 if out is not None:
-                    F.append(out[0])
+                    items.append((key, out[0], pr))
+            # the unit's feature rows get the extras together (each row needs the other signal's row)
+            for (key, f, _), x in zip(items, self.xs.unit(items)):
+                row = np.r_[np.asarray(f, float), np.asarray(x, float)]
+                F.append(row)
+                if self.record is not None:
+                    self.record.setdefault(key, []).append((int(t[i]), row))
         if not todo:
             return []
-        F = np.array(F, dtype=float).reshape(-1, len(fx.FEATS))
+        F = np.array(F, dtype=float).reshape(-1, len(xt.FEATS_ALL))
         self.n["scored"] += len(F)
         scores, F = iter(self.det.scores(F)), iter(F)
         events = []

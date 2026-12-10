@@ -27,6 +27,7 @@ import numpy as np
 import pandas as pd
 
 import detectors as dt
+import extras as xt
 import features as fx
 import live
 import load
@@ -63,6 +64,7 @@ def raw_window(split, machines, start, end):
 def run_live(raw, det, persist, chunk):
     lv = live.Live(det, persist)
     lv.fe = Recording()
+    lv.record = {}                     # every scored row with its 25 inputs (15 features + extras.py)
     for a in range(0, len(raw), chunk):
         lv.feed(raw.iloc[a:a + chunk])
     return lv
@@ -81,13 +83,13 @@ def live_tracker_events(lv, det, persist, channel=None):
     For the pair: channel=i gives that channel's own tracker, channel=None the combined PairTracker the app uses."""
     pair = getattr(det, "kind", "") == "pair"
     out = []
-    for key, rows in lv.fe.seen.items():
+    for key, rows in lv.record.items():
         if pair and channel is None:
             tr = dt.PairTracker(det, persist)
         else:
             th = channel_thresholds(det)[channel or 0][1]
             tr = dt.AlarmTracker(th.get("warn"), th["alarm"], persist)
-        fr = [(t, f) for t, _, f in rows if f is not None]
+        fr = rows
         if not fr:
             continue
         sc = det.scores(np.vstack([f for _, f in fr]))
@@ -115,6 +117,7 @@ def run(split="test", machines=(9990675, 9990771, 20190405), start=None, end=Non
     # offline
     d = load.load(split, machines, start, end)
     meta, F = fx.replay(d)
+    F = np.c_[F, xt.offline(meta, F, xt.press_for(meta, d))]
     s_off = det.scores(F)
     chans = channel_thresholds(det)
     pair = len(chans) > 1
@@ -130,7 +133,9 @@ def run(split="test", machines=(9990675, 9990771, 20190405), start=None, end=Non
     for i, k in enumerate(zip(meta.equipmentid.astype(int), meta.deviceid.astype(str), meta.fixture.astype(int),
                               meta.signal)):
         off[k].append(i)
-    live_rows = {k: [(t, f) for t, _, f in v if f is not None] for k, v in lv.fe.seen.items()}
+    live_rows = lv.record
+    seen_rows = {k: [t for t, _, f in v if f is not None] for k, v in lv.fe.seen.items()}
+    assert {k: [t for t, _ in v] for k, v in live_rows.items()} == {k: v for k, v in seen_rows.items() if v},         "live scored rows differ from the feature engine's own record"
     bad_r, bad_f, bad_s, n_cmp = [], [], [], 0
     for k in sorted(set(off) | set(live_rows), key=str):
         a, b = off.get(k, []), live_rows.get(k, [])
@@ -141,10 +146,11 @@ def run(split="test", machines=(9990675, 9990771, 20190405), start=None, end=Non
             continue
         Fo, Fl = F[a], np.vstack([f for _, f in b])
         n_cmp += len(a)
-        dif = np.abs(Fo - Fl)
-        if np.nanmax(np.where(np.isnan(Fo) & np.isnan(Fl), 0, dif)) > 1e-9:
-            j, c = np.unravel_index(np.nanargmax(dif), dif.shape)
-            bad_f.append(f"{k}: feature {fx.FEATS[c]} row {j}: offline {Fo[j, c]:.6g}, live {Fl[j, c]:.6g}")
+        dif = np.where(np.isnan(Fo) & np.isnan(Fl), 0, np.abs(Fo - Fl))
+        dif = np.where(np.isnan(Fo) != np.isnan(Fl), np.inf, dif)      # missing on one side only
+        if np.max(dif) > 1e-9:
+            j, c = np.unravel_index(np.argmax(dif), dif.shape)
+            bad_f.append(f"{k}: feature {xt.FEATS_ALL[c]} row {j}: offline {Fo[j, c]:.6g}, live {Fl[j, c]:.6g}")
         so, sl = s_off[a], det.scores(Fl)
         if np.max(np.abs(so - sl)) > 1e-9:
             bad_s.append(f"{k}: max score difference {np.max(np.abs(so - sl)):.3g}")

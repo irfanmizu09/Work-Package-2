@@ -147,6 +147,7 @@ def coming(meta):
 
 
 def type_inputs(F, signal, mix):
+    F = np.asarray(F)[:, :len(fx.FEATS)]
     return np.c_[F, (np.asarray(signal) == "p4").astype(float), mix]
 
 
@@ -209,7 +210,9 @@ def run(save=True):
     global F_global
     import live                    # here, not at the top: live imports this module
     t0 = time.time()
-    meta, F, *_ = ev.build(None, 0)
+    import extras as xt
+    meta, F, _, _, tag = ev.build(None, 0)
+    F = xt.full(meta, F, tag)
     F_global = F
     sl, ok = ev.slices(meta)
     real = meta.ep.to_numpy() < 0

@@ -27,6 +27,7 @@ import pandas as pd
 import combine as cb
 import detectors as dt
 import evaluate as ev
+import extras as xt
 import load
 
 TOTAL = 2.0
@@ -61,6 +62,7 @@ def tails(sc, s, thr, evs):
 def run(test_rules=(), seed=0):
     t0 = time.time()
     meta, F, eps, rj, tag = ev.build(None, seed)
+    F = xt.full(meta, F, tag) if len(joblib.load(os.path.join(load.OUT, f"model_pair_{tag}.joblib"))["feats"]) > 15 else F
     art = joblib.load(os.path.join(load.OUT, f"model_pair_{tag}.joblib"))
     sl, ok = ev.slices(meta)
     tu, te = (sl == "tune") & ok, (sl == "test") & ok

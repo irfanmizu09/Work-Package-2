@@ -78,7 +78,7 @@ class Weighted(dt.Trained):
     def scores(self, F):
         if len(F) == 0:
             return np.zeros(0)
-        return self.model.predict_proba(F)[:, 1] * (F[:, fx.FEATS.index("warm")] >= 0.34)
+        return self.model.predict_proba(F[:, :self.model.n_features_in_])[:, 1] * (F[:, fx.FEATS.index("warm")] >= 0.34)
 
 
 def cols(F, extra, rows):

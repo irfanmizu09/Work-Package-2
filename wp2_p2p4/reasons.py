@@ -8,7 +8,9 @@ The 15 features are grouped into what an operator would recognise:
   peers      different from the machine's other        near_diff, rej_diff (often: the OTHER fixtures of the
              fixtures                                  machine are near the limit / rejecting, this one not yet)
   rejects    rejects on this fixture lately            rej_w200
-(warm, the warm-up gate, is never changed.)
+  press      test pressure unlike its normal           pr_s, pr_m, pr_peer, pr_inst   (extras.py, from v3)
+  other      the fixture's other signal (P2 / P4)      o_d_m, o_abs_d_m, o_cusum, o_trend, o_headroom, o_near_g
+(warm, the warm-up gate, is never changed. A model on the 15 features only (up to v2) uses the first six groups.)
 
 Trees channel: each group in turn is set back to a NORMAL fixture's value (the median of the fit slice's quiet,
 healthy rows) and the drop in the trees' score is that group's share of the alert. The groups that carry most of
@@ -27,10 +29,11 @@ import numpy as np
 import pandas as pd
 
 import detectors as dt
+import extras as xt
 import features as fx
 import load
 
-FI = {f: i for i, f in enumerate(fx.FEATS)}
+FI = {f: i for i, f in enumerate(xt.FEATS_ALL)}
 GROUPS = {
     "shift": (["d_s", "d_m", "d_l", "abs_d_s", "abs_d_m"], "shifted from its own normal"),
     "trend": (["trend", "toward"], "how it is moving"),
@@ -38,13 +41,18 @@ GROUPS = {
     "limit": (["headroom", "eta_log", "near_g"], "room to the limit"),
     "peers": (["near_diff", "rej_diff"], "different from the machine's other fixtures"),
     "rejects": (["rej_w200"], "rejects on this fixture lately"),
+    "press": (list(xt.PRESS), "test pressure unlike its normal"),
+    "other": (list(xt.OTHER), "the fixture's other signal (P2 / P4)"),
 }
 # A group can only be a reason when the alert's values really differ from normal: by at least this much on
 # one of its features, in the feature's own units. Without it the trees' fine splits made "+0.0 %" a top reason.
 MEANINGFUL = {"d_s": 0.5, "d_m": 0.5, "d_l": 0.5, "abs_d_s": 0.5, "abs_d_m": 0.5,      # sigma
               "trend": 0.1, "toward": 1.0,                                              # sigma / 100 units; side
               "cusum": 0.5, "headroom": 0.05, "eta_log": 0.3, "near_g": 0.01,           # 5 % of tol; x2 units
-              "near_diff": 0.01, "rej_diff": 0.002, "rej_w200": 1.0}                    # share; reject rate; units
+              "near_diff": 0.01, "rej_diff": 0.002, "rej_w200": 1.0,                    # share; reject rate; units
+              "pr_s": 0.5, "pr_m": 0.5, "pr_peer": 0.5, "pr_inst": 0.3,                 # sigma of the pressure
+              "o_d_m": 0.5, "o_abs_d_m": 0.5, "o_cusum": 0.5, "o_trend": 0.1,           # as the signal's own
+              "o_headroom": 0.05, "o_near_g": 0.01}
 REF = os.path.join(load.OUT, "reasons_ref.json")
 MIN_SHARE = 0.15          # a group is a reason when it carries at least this share of the trees' score
 TOP = 3
@@ -52,7 +60,7 @@ TOP = 3
 
 def value_text(g, f):
     """The numbers behind a group, from the feature row f."""
-    F = dict(zip(fx.FEATS, map(float, f)))
+    F = dict(zip(xt.FEATS_ALL, map(float, f)))
     if g == "shift":
         return f"{F['d_m']:+.1f} σ over the last ~100 units ({F['d_s']:+.1f} σ over the last ~30)"
     if g == "trend":
@@ -73,46 +81,64 @@ def value_text(g, f):
         return f"{part(nd, 'more units near the limit')}, {part(rd, 'more rejects')} (same machine and device)"
     if g == "rejects":
         return f"{F['rej_w200']:.0f} rejects in the last 200 units"
+    if g == "press":
+        txt = f"{F['pr_m']:+.1f} σ from its normal pressure over the last ~100 units ({F['pr_s']:+.1f} σ over ~30)"
+        if F["pr_peer"] == F["pr_peer"]:
+            txt += f", {F['pr_peer']:+.1f} σ against the machine's other fixtures"
+        return txt + f", wobble {F['pr_inst']:.1f} σ"
+    if g == "other":
+        if F["o_d_m"] != F["o_d_m"]:
+            return "not measured on this unit"
+        return (f"{F['o_d_m']:+.1f} σ over the last ~100 units, {F['o_headroom'] * 100:.0f} % of tolerance left"
+                + (f", CUSUM {F['o_cusum']:.1f}" if F["o_cusum"] >= 0.5 else "")
+                + (f", {F['o_near_g']:.0%} of recent units at 80-100 %" if F["o_near_g"] >= 0.005 else ""))
     return ""
 
 
+def groups_for(n):
+    """The groups a feature row of n columns has (15: the first six; 25: all)."""
+    return {g: v for g, v in GROUPS.items() if all(FI[c] < n for c in v[0])}
+
+
 def reference(refresh=False):
-    """Normal values (15) = median of fit-slice rows that are healthy: real (not injected), limits trusted, no
+    """Normal values (15 + 10 extras) = median of fit-slice rows that are healthy: real (not injected), limits trusted, no
     reject in the last 200 units and no reject cluster coming (realtarget's label 0). Cached as json."""
     if os.path.exists(REF) and not refresh:
         with open(REF) as fh:
             return np.array(json.load(fh)["normal"], float)
     import evaluate as ev
     import realtarget as rt
-    meta, F, *_ = ev.build(None, 0)
+    meta, F, _, _, tag = ev.build(None, 0)
+    F = xt.full(meta, F, tag)
     sl, ok = ev.slices(meta)
     y, use = rt.real_labels(meta)
     m = (sl == "fit") & ok & use & (y == 0) & (F[:, FI["rej_w200"]] == 0) & (F[:, FI["warm"]] >= 0.34)
     ref = np.nanmedian(F[m], axis=0)
     with open(REF, "w") as fh:
-        json.dump({"normal": ref.tolist(), "feats": fx.FEATS, "rows": int(m.sum()),
+        json.dump({"normal": ref.tolist(), "feats": xt.FEATS_ALL, "rows": int(m.sum()),
                    "from": "fit slice, healthy rows (reasons.py)"}, fh, indent=1)
     return ref
 
 
 def differs(g, f, ref):
     """True when the group's values are really away from normal (MEANINGFUL)."""
-    return any(abs(f[FI[c]] - ref[FI[c]]) >= MEANINGFUL[c] for c in GROUPS[g][0])
+    return any(abs(f[FI[c]] - ref[FI[c]]) >= MEANINGFUL[c] for c in GROUPS[g][0])   # NaN: never
 
 
 def trees_shares(trees, f, ref):
     """{group: share of the trees' score that goes away when the group is set to normal}; 0 for a group whose
     values are not really away from normal."""
     f = np.asarray(f, float)
-    X = np.repeat(f[None, :], len(GROUPS) + 1, axis=0)
-    for j, (cols, _) in enumerate(GROUPS.values(), start=1):
+    G = groups_for(min(len(f), len(ref)))
+    X = np.repeat(f[None, :], len(G) + 1, axis=0)
+    for j, (cols, _) in enumerate(G.values(), start=1):
         for c in cols:
             X[j, FI[c]] = ref[FI[c]]
     s = trees.scores(X)
     if s[0] <= 0:
-        return {g: 0.0 for g in GROUPS}
+        return {g: 0.0 for g in G}
     return {g: float(max(0.0, (s[0] - s[j]) / s[0])) if differs(g, f, ref) else 0.0
-            for j, g in enumerate(GROUPS, start=1)}
+            for j, g in enumerate(G, start=1)}
 
 
 def explain(det, f, channels, ref):
@@ -141,7 +167,8 @@ def run():
     import live
     t0 = time.time()
     ref = reference(refresh=True)
-    meta, F, *_ = ev.build(None, 0)
+    meta, F, _, _, tag = ev.build(None, 0)
+    F = xt.full(meta, F, tag)
     sl, ok = ev.slices(meta)
     det, persist, _ = live.detector(os.path.join(load.OUT, "model_pair_all_s0.joblib"))
     rows = np.flatnonzero((sl == "test") & ok & (meta.ep.to_numpy() < 0))

@@ -31,6 +31,7 @@ import numpy as np
 import sklearn
 
 import detectors as dt
+import extras as xt
 import evaluate as ev
 import features as fx
 import load
@@ -68,7 +69,8 @@ def build(version=VERSION):
     pkg = {
         "version": version, "created": datetime.now().isoformat(timespec="seconds"),
         "what": "P2/P4 output drift early warning per (machine, device, fixture, signal): CUSUM OR real-reject trees",
-        "feats": list(fx.FEATS), "feature_engine": feat_engine,
+        "feats": list(pair["feats"]), "feature_engine": feat_engine,
+        "extra_engine": dict(xt.ENGINE) if len(pair["feats"]) > len(fx.FEATS) else None,
         "cusum": dict(pair["cusum"]), "trees_model": pair["model"], "trees": dict(pair["trees"]),
         "trees_warm_gate": 0.34, "persist": pair["persist"], "clear_n": clear_n,
         "step_down": list(dt.STEP_DOWN) if dt.STEP_DOWN else None,
@@ -94,7 +96,7 @@ def build(version=VERSION):
     spec["risk"] = {k: v for k, v in pkg["risk"].items() if not k.startswith("iso_")}
     spec["plain_names"] = PLAIN
     spec["trees_model"] = {"type": type(pair["model"]).__name__, "trees": int(pair["model"].n_iter_),
-                           "max_leaf_nodes": pair["model"].max_leaf_nodes, "inputs": len(fx.FEATS)}
+                           "max_leaf_nodes": pair["model"].max_leaf_nodes, "inputs": int(pair["model"].n_features_in_)}
     spec["limits"] = {"devices": int(lim.deviceid.nunique()), "rows": len(lim),
                       "source": os.path.basename(load.LIMITS_RPT) if os.path.exists(load.LIMITS_RPT) else "recovered"}
     spec["code_sha256"] = {f: sha(os.path.join(HERE, f)) for f in CODE}
