@@ -120,6 +120,8 @@ python verify.py --machines ""       # all machines
 python freeze.py                     # save the frozen pair -> out/model_pair_all_s0.joblib
 python risk.py                       # risk curves + error-type test -> out/risk_all_s0.joblib
 python reasons.py                    # normal values for the reasons -> out/reasons_ref.json, + test check
+python final.py                      # the shipped model: fit to Jul 23, tuned on the last 3 weeks
+python export.py --pair out/model_pair_final_s0.joblib --version wp2_drift_v4
 python stepdown.py --test none 0.5,30   # alarm step-down rules, each re-tuned (table above)
 python verify.py --model out/model_pair_all_s0.joblib   # the same check for the frozen pair
 python seeds.py --summary            # the table above
@@ -175,7 +177,7 @@ both far better than the plant-wide mix, 1.76), so the alert shows the mix.
 Everything the live engine needs ships as one versioned folder, built by `python export.py`:
 
 ```
-out/wp2_drift_v3/
+out/wp2_drift_v4/
   model.joblib    ~1 MB; plain Python / numpy / scikit-learn objects only (loads without this repo's code):
                   CUSUM lines, the 250 real-reject trees (25 inputs) and their lines, the extra inputs' settings,
                   alarm / clear rules, risk curves and
@@ -201,7 +203,15 @@ verify` -> move the package and the engine code into sensata2026 (`irfan_study`,
 
 v1 = the frozen setup above with latched alarms; v2 = the same trees with the alarm step-down and its re-tuned
 alarm lines; v3 = v2 with the trees retrained on 25 inputs (pressure and the other signal), trees lines 0.000233 /
-0.183. All fitted to 2026-07-02 (not yet refit on all data). The seed tables and WP1 comparison above are v1. On all machines of the test slice
+0.183. v1–v3 fitted to 2026-07-02. The seed tables and WP1 comparison above are v1.
+
+**v4 = the shipped model** (`final.py`, as WP1's model B): v3's recipe moved forward in time. Trees fitted on
+2026-05-01 → 2026-07-23 (18,958 positives, 3 weeks more than v3); both channels' thresholds, the budget pair and
+the risk curves set on the newest weeks, 2026-07-23 → 2026-08-12, held back from the trees (the weeks after the
+reject rate fell). Chosen there: CUSUM at 0.5 + trees at 1.0 (CUSUM warning 1.80 / alarm 10.3, trees 0.000997 /
+0.191), normal values for the reasons from the fit weeks' healthy rows. On those weeks (tuning, **not a test**):
+1.59 alerts / machine / day, 49 % of new clusters warned before the 1st reject. No weeks are left to test on, so
+how good it is rests on v3's test; re-test on a newer export. `scorer.py verify` on all machines: all 6 checks pass. On all machines of the test slice
 `scorer.py verify` passes all 6 checks.
 
 ## Limits — read before relying on it

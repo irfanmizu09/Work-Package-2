@@ -74,7 +74,8 @@ def detector(path=None):
             det = dt.Pair(art["model"], art["cusum"], art["trees"])
             rp = os.path.join(os.path.dirname(path), f"risk_{art['trained_on']}.joblib")
             det.risk = joblib.load(rp)["risk"] if os.path.exists(rp) else None
-            det.reasons_ref = rs_.reference() if os.path.exists(rs_.REF) else None
+            rf = rs_.ref_path(art["trained_on"])
+            det.reasons_ref = rs_.reference(path=rf) if os.path.exists(rf) else None
             return det, art["persist"], \
                 (f"CUSUM OR real-reject trees (frozen setup, {art['trained_on']}; CUSUM at {b['cusum']}, trees at "
                  f"{b['trees']}, total {art['budget']} alerts / machine / day"

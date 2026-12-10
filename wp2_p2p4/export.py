@@ -60,9 +60,10 @@ def sha(path):
     return h.hexdigest()
 
 
-def build(version=VERSION):
-    pair, rsk = joblib.load(PAIR), joblib.load(RISK)
-    ref = rs.reference()
+def build(version=VERSION, pair_path=PAIR):
+    pair = joblib.load(pair_path)
+    rsk = joblib.load(os.path.join(os.path.dirname(pair_path), f"risk_{pair['trained_on']}.joblib"))
+    ref = rs.reference(path=rs.ref_path(pair["trained_on"]))
     lim = load.limits()
     feat_engine = {k: getattr(fx, k) for k in ("WARM", "K_CUSUM", "CUSUM_CAP", "FREEZE_MAX", "GAP_H", "RELEARN")}
     clear_n = inspect.signature(dt.PairTracker).parameters["clear_n"].default
@@ -83,8 +84,9 @@ def build(version=VERSION):
         "mix": {"types": list(rk.TYPES), "names": dict(rk.TYPE_NAMES), "w_long": rk.W_LONG, "w_short": rk.W_SHORT},
         "limits": {c: lim[c].tolist() for c in lim.columns},
         "trained": {"on": pair["trained_on"], "fit_rows": pair["fit_rows"], "fit_positives": pair["fit_positives"],
-                    "fit_to": pair["fit_to"], "thresholds_tuned_on": f"{ev.T_TUNE:%Y-%m-%d} .. start of test split",
-                    "risk_fitted_on": "tune slice", "normal_values_from": "fit slice, healthy rows"},
+                    "fit_to": pair["fit_to"],
+                    "thresholds_tuned_on": pair.get("tuned_on", f"{ev.T_TUNE:%Y-%m-%d} .. start of test split"),
+                    "risk_fitted_on": "the same weeks as the thresholds", "normal_values_from": "fit slice, healthy rows"},
         "versions": {"python": platform.python_version(), "scikit-learn": sklearn.__version__,
                      "numpy": np.__version__, "joblib": joblib.__version__},
     }
@@ -114,4 +116,6 @@ def build(version=VERSION):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="pack the frozen WP2 model into one versioned folder")
     ap.add_argument("--version", default=VERSION)
-    build(ap.parse_args().version)
+    ap.add_argument("--pair", default=PAIR, help="frozen pair: freeze.py's (default) or final.py's")
+    a = ap.parse_args()
+    build(a.version, a.pair)

@@ -100,11 +100,17 @@ def groups_for(n):
     return {g: v for g, v in GROUPS.items() if all(FI[c] < n for c in v[0])}
 
 
-def reference(refresh=False):
+def ref_path(trained_on):
+    """The normal values that go with a frozen pair: final.py writes its own; otherwise reasons_ref.json."""
+    p = os.path.join(load.OUT, f"reasons_ref_{trained_on}.json")
+    return p if os.path.exists(p) else REF
+
+
+def reference(refresh=False, path=REF):
     """Normal values (15 + 10 extras) = median of fit-slice rows that are healthy: real (not injected), limits trusted, no
     reject in the last 200 units and no reject cluster coming (realtarget's label 0). Cached as json."""
-    if os.path.exists(REF) and not refresh:
-        with open(REF) as fh:
+    if os.path.exists(path) and (not refresh or path != REF):
+        with open(path) as fh:
             return np.array(json.load(fh)["normal"], float)
     import evaluate as ev
     import realtarget as rt
