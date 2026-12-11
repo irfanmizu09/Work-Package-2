@@ -144,7 +144,8 @@ python verify.py --machines ""       # all machines
 python freeze.py                     # save the frozen pair -> out/model_pair_all_s0.joblib
 python risk.py                       # risk curves + error-type test -> out/risk_all_s0.joblib
 python reasons.py                    # normal values for the reasons -> out/reasons_ref.json, + test check
-python final.py                      # the shipped model: fit to Jul 23, tuned on the last 3 weeks
+python final.py --budgets 0.5,1.0 --tag v5b   # the shipped model (v5b): fit to Jul 23, tuned on the last 3 weeks
+python wp1split.py                   # the v5b recipe on WP1's split, tested on Jul 23 - Aug 12
 python export.py --pair out/model_pair_final_s0.joblib --version wp2_drift_v4
 python warnclear.py --test "share 0.1 / clear 1.0,30"   # warning lines and clear rule (table above)
 python stepdown.py --test none 0.5,30   # alarm step-down rules, each re-tuned (table above)
@@ -231,7 +232,7 @@ v1 = the frozen setup above with latched alarms; v2 = the same trees with the al
 alarm lines; v3 = v2 with the trees retrained on 25 inputs (pressure and the other signal), trees lines 0.000233 /
 0.183. v1–v3 fitted to 2026-07-02. The seed tables and WP1 comparison above are v1.
 
-**v4 = the shipped model** (`final.py`, as WP1's model B): v3's recipe moved forward in time. Trees fitted on
+**v4** (`final.py`, as WP1's model B; the first refit on all the data): v3's recipe moved forward in time. Trees fitted on
 2026-05-01 → 2026-07-23 (18,958 positives, 3 weeks more than v3); both channels' thresholds, the budget pair and
 the risk curves set on the newest weeks, 2026-07-23 → 2026-08-12, held back from the trees (the weeks after the
 reject rate fell). Chosen there: CUSUM at 0.5 + trees at 1.0 (CUSUM warning 1.80 / alarm 10.3, trees 0.000997 /
@@ -249,16 +250,63 @@ under the new clear rule the alarm events shift slightly and the choice moved fr
 rarely. On the tuning weeks (**not a test**): 1.90 alerts / machine / day, 64 % of new clusters warned before the
 1st reject. `scorer.py verify` on all machines of the test slice: all 6 checks pass.
 
+**v5b = the shipped model** (`final.py --budgets 0.5,1.0 --tag v5b`): v5 with v4's budget pair fixed instead of
+searched, so the CUSUM stays a real alarm channel. Same trees (fitted 2026-05-01 → 2026-07-23, 18,958 positives)
+and v5's warning rule. Lines set on 2026-07-23 → 2026-08-12: CUSUM warning 2.41 / alarm 10.3, trees 0.0764 /
+0.210 (v5: CUSUM alarm 28.2, trees 0.117). On those weeks (tuning, **not a test**): 1.49 alerts / machine / day,
+49 % of new clusters warned before the 1st reject, 58 % caught, +89 extra rejects. How good the recipe is on
+weeks it has not seen is the next section.
+
+## Tested on WP1's split (`wp1split.py`, the v5b recipe)
+
+v4–v5b are tuned on WP1's test weeks, so they have no test of their own. To test the v5b recipe the way WP1 tested
+its model, the same recipe was refitted on WP1's split and the test weeks scored once:
+fit 2026-05-01 → 07-15 (17,330 positives), tune 07-15 → 07-23 (alarm lines at CUSUM 0.5 + trees 1.0 false alarms /
+machine / day, warning lines at 10 % of readings in warning, clear (1.0, 30)), test 07-23 → 08-12 (WP1's test
+split). The 8 tuning days set lines of CUSUM 2.36 / 14.3 and trees 0.0436 / 0.261, so this tests the **recipe**,
+not v5b's exact lines.
+
+**WP1's label gives the same model.** The trees were also trained on WP1's label (any first-test status WP1 maps
+to P2 / P4: output, pressure / fill, unstable, electrical; WP1 `data/failure/status_mapping.csv`). Of the 20,189
+first passes WP1 counts as P2 / P4 failures, 9,512 (47 %) have a P2 / P4 reading, and those are exactly WP2's
+output rejects; the rest stop before the output is read, so no fixture stream ever sees them. Both labels gave
+the same positives, the same lines and the same numbers below.
+
+Fair board, test slice (55 new clusters; ranges are 5–95 % bootstrap over machines):
+
+| | alarms / machine / day | false alarms | new clusters warned before 1st reject | caught | extra rejects | lift |
+|---|---|---|---|---|---|---|
+| **CUSUM OR trees** | 1.09 | 0.89 | **42 %** (14–65) | 47 % | +84 | 1.3 |
+| trees alone | 0.81 | 0.64 | 40 % (12–63) | 40 % | +26 | 1.1 |
+| CUSUM alone | 0.27 | 0.25 | 4 % (0–8) | 11 % | +58 | 2.0 |
+
+In line with v3's test (fitted to Jul 2: 40 % before the 1st reject, 58 % caught, +85) at fewer alarms.
+
+WP1's early-warning test (`leadtime.py`: 436 floor-rule switch-ons on WP1's own test file, real data, nothing
+injected; WP2 alarms raised vs WP1 alerts raised after 60 quiet units on the fixture):
+
+| | alerts / machine / day | first | floor rule first | no alert | median lead |
+|---|---|---|---|---|---|
+| **WP2 CUSUM OR trees** | 0.76 | **13.1 %** | **5.0 %** | 81.9 % | **94 units / 4.5 h** |
+| WP2 trees alone | 0.52 | 11.9 % | 3.4 % | 84.6 % | 97 units / 4.6 h |
+| WP1 risk 5.0 %+ | 0.72 | 11.9 % | 17.2 % | 68.6 % | 46 units / 2.6 h |
+| WP1 risk 3.2 %+ | 0.98 | 17.4 % | 20.2 % | 59.4 % | 46.5 units / 2.8 h |
+
+At the same alert volume WP2 is first about as often as WP1, is late far less often (5 % vs 17 %) and warns
+almost twice as early. Files: `out/wp1split_board.csv`, `out/wp1split_floor.csv`, `out/wp1split.log`.
+
 ## Limits — read before relying on it
 
-- **One test window.** All results rest on 3 weeks (Jul 23 – Aug 12) and 55 new clusters. Re-test on a newer
-  export before trusting the percentages to a few points.
+- **One test window.** All results rest on 3 weeks (Jul 23 – Aug 12) and 55 new clusters; v4–v5b are tuned on
+  those weeks and are tested only through the recipe on WP1's split (above). Re-test on a newer export before
+  trusting the percentages to a few points.
 - **No record of real fixes.** Without recalibration / fixture-swap logs, R2's "recentre this fixture" list
   cannot be shown to prevent rejects, and the model cannot learn what a fix looks like.
 - **Scores are not probabilities.** An alert means "drifting", not "x % chance of a reject". The risk band is
   the closest thing, and its percentages did not hold from the tune to the test weeks (see above).
-- **Output rejects only.** WP2 labels P2/P4 *output* failures; pressure / stability statuses (counted by WP1)
-  are left out on purpose.
+- **Output rejects only.** WP2 labels P2/P4 *output* failures. Pressure / stability statuses (counted by WP1)
+  have no P2 / P4 reading, so a fixture stream cannot see them: training on WP1's label gives the same model
+  (above).
 - **Retrain** after changes to limits, recipes or firmware, and when the real-reject rate shifts (it fell about
   1.7× after late July); the retrain gate in sensata2026 (`sentinel/retrain.py`, R3) judges a new model on
   real faults against CUSUM.
