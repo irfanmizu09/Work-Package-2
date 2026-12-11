@@ -16,6 +16,7 @@ Writes out/model_pair_final_s<seed>.joblib, out/risk_final_s<seed>.joblib, out/r
 then `python export.py --pair out/model_pair_final_s0.joblib --version wp2_drift_vN`.
 
     python final.py
+    python final.py --budgets 0.5,1.0 --tag v5b     # v5b: v5's warning rule with v4's CUSUM / trees split
 """
 import argparse
 import itertools
@@ -43,7 +44,8 @@ TOTAL, PERSIST = 2.0, 3
 WARN_SHARE = 0.10           # warnclear.py
 
 
-def run(seed=0):
+def run(seed=0, budgets=None, tag=""):
+    sfx = f"_{tag}" if tag else ""
     t0 = time.time()
     meta, F, eps, rj, tag = ev.build(None, seed)
     F = xt.full(meta, F, tag)
@@ -67,7 +69,10 @@ def run(seed=0):
         x, _ = btu.counts(cb.union(evt[("cusum", bc)], evt[("trees", br)]))
         grid.append({"bc": bc, "br": br, "alarms_mday": x.alarms.sum() / md, **cb.sb.numbers(x)})
     grid = pd.DataFrame(grid)
-    pick = grid[grid.alarms_mday <= TOTAL].sort_values(["new_pre", "excess"], ascending=False).iloc[0]
+    if budgets:                                          # a fixed pair (v5b), not the search
+        pick = grid[(grid.bc == budgets[0]) & (grid.br == budgets[1])].iloc[0]
+    else:
+        pick = grid[grid.alarms_mday <= TOTAL].sort_values(["new_pre", "excess"], ascending=False).iloc[0]
     bc, br = float(pick.bc), float(pick.br)
     th_c, th_r = dict(thr[("cusum", bc)]), dict(thr[("trees", br)])
     for k, th in (("cusum", th_c), ("trees", th_r)):     # warning lines by time in warning (v5)
@@ -83,10 +88,10 @@ def run(seed=0):
           f"  on those weeks (tuning, not a test): {pick.alarms_mday:.2f} alerts / machine / day, new clusters warned "
           f"before the 1st reject {pick.new_pre:.0f} %, caught {pick.new_det:.0f} %, extra rejects {pick.excess:+.0f} "
           f"({time.time() - t0:.0f}s)", flush=True)
-    path = os.path.join(load.OUT, f"model_pair_final_s{seed}.joblib")
+    path = os.path.join(load.OUT, f"model_pair_final_s{seed}{sfx}.joblib")
     joblib.dump({"kind": "pair", "feats": xt.FEATS_ALL, "model": model.model, "cusum": th_c, "trees": th_r,
                  "persist": PERSIST, "step_down": dt.STEP_DOWN, "clear": dt.CLEAR, "warn_share": WARN_SHARE, "budget": TOTAL, "budgets": {"cusum": bc, "trees": br},
-                 "trained_on": f"final_s{seed}", "fit_rows": n, "fit_positives": npos, "fit_to": str(t_split),
+                 "trained_on": f"final_s{seed}{sfx}", "fit_rows": n, "fit_positives": npos, "fit_to": str(t_split),
                  "tuned_on": f"{t_split:%Y-%m-%d} .. {meta.testtime.max():%Y-%m-%d}"}, path)
 
     # risk curves on the same held-back weeks (as risk.py)
@@ -99,7 +104,7 @@ def run(seed=0):
         m = tu & real & g
         iso[name] = IsotonicRegression(y_min=0, y_max=1, out_of_bounds="clip").fit(s_tr[m], y[m])
         print(f"  risk curve '{name}': {m.sum():,} rows, {y[m].mean():.2%} with a reject cluster coming", flush=True)
-    rpath = os.path.join(load.OUT, f"risk_final_s{seed}.joblib")
+    rpath = os.path.join(load.OUT, f"risk_final_s{seed}{sfx}.joblib")
     joblib.dump({"risk": rk.Risk(iso["quiet"], iso["busy"], None, None), "band": rk.BAND, "types": rk.TYPES,
                  "horizon": rk.HORIZON, "cluster": rk.CLUSTER, "pair": path, "fit_to": str(t_split)}, rpath)
 
@@ -107,7 +112,7 @@ def run(seed=0):
     FI = {f: i for i, f in enumerate(xt.FEATS_ALL)}
     m = fit & use & (yr == 0) & (F[:, FI["rej_w200"]] == 0) & (F[:, FI["warm"]] >= 0.34)
     ref = np.nanmedian(F[m], axis=0)
-    fpath = os.path.join(load.OUT, f"reasons_ref_final_s{seed}.json")
+    fpath = os.path.join(load.OUT, f"reasons_ref_final_s{seed}{sfx}.json")
     with open(fpath, "w") as fh:
         json.dump({"normal": ref.tolist(), "feats": xt.FEATS_ALL, "rows": int(m.sum()),
                    "from": f"fit slice to {t_split:%Y-%m-%d}, healthy rows (final.py)"}, fh, indent=1)
@@ -118,4 +123,7 @@ def run(seed=0):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="the shipped model: refit on all data, tuned on the last weeks")
     ap.add_argument("--seed", type=int, default=0)
-    run(ap.parse_args().seed)
+    ap.add_argument("--budgets", help="fixed CUSUM,trees budget pair instead of the search, e.g. 0.5,1.0")
+    ap.add_argument("--tag", default="", help="suffix for the output files, e.g. v5b")
+    a = ap.parse_args()
+    run(a.seed, tuple(float(x) for x in a.budgets.split(",")) if a.budgets else None, a.tag)
