@@ -6,7 +6,11 @@ Same recipe as freeze.py + combine.py + risk.py + reasons.py, moved forward in t
          thresholds, the CUSUM + trees budget pair (as combine.py: most new clusters warned before the 1st
          reject within TOTAL alerts / machine / day; ties: excess), the risk curves (as risk.py)
   normal values for the reasons: median of the fit slice's healthy rows (as reasons.py)
-The alarm rules (persist 3, clear 60, step-down) are unchanged. There is no test slice left: how good the setup
+From v5 the warning lines are not the ones evaluate.tune prices by warnings raised: each channel's warning line is
+the lowest that keeps its stream in warning (or above) at most WARN_SHARE of the tuning weeks' readings, under the
+clear rule detectors.CLEAR (1.0 x warning line, 30 readings) (warnclear.py). The alarm lines and the budget pair are
+chosen as before (the pair is chosen on alarms only, so the warning lines do not change it).
+The other alarm rules (persist 3, step-down) are unchanged. There is no test slice left: how good the setup
 is comes from v3's test (docs/MODEL_CARD.md); the numbers printed here are on the tuning weeks, not a test.
 Writes out/model_pair_final_s<seed>.joblib, out/risk_final_s<seed>.joblib, out/reasons_ref_final_s<seed>.json;
 then `python export.py --pair out/model_pair_final_s0.joblib --version wp2_drift_vN`.
@@ -33,8 +37,10 @@ import load
 import realtarget as rt
 import reasons as rs
 import risk as rk
+import warnclear as wc
 
 TOTAL, PERSIST = 2.0, 3
+WARN_SHARE = 0.10           # warnclear.py
 
 
 def run(seed=0):
@@ -63,14 +69,23 @@ def run(seed=0):
     grid = pd.DataFrame(grid)
     pick = grid[grid.alarms_mday <= TOTAL].sort_values(["new_pre", "excess"], ascending=False).iloc[0]
     bc, br = float(pick.bc), float(pick.br)
-    th_c, th_r = thr[("cusum", bc)], thr[("trees", br)]
+    th_c, th_r = dict(thr[("cusum", bc)]), dict(thr[("trees", br)])
+    for k, th in (("cusum", th_c), ("trees", th_r)):     # warning lines by time in warning (v5)
+        w = wc.line_for_share(sctu, sig[k], th["alarm"], WARN_SHARE, int(tu.sum()))
+        if w is None:
+            raise SystemExit(f"{k}: no warning line keeps the share in warning under {WARN_SHARE:.0%}")
+        _, num = wc.settings_numbers(sctu, sig[k], {"warn": w, "alarm": th["alarm"]}, int(tu.sum()))
+        print(f"  {k} warning line {th['warn']:.4g} -> {w:.4g}: {num['in_warning_pct']} % of readings in warning, "
+              f"open median {num['open_med']:.0f} readings, {num['false_raises_mday']} false raises / machine / day",
+              flush=True)
+        th["warn"] = w
     print(f"pair chosen on {t_split:%Y-%m-%d} .. end: CUSUM {bc} + trees {br}; CUSUM {th_c}, trees {th_r}\n"
           f"  on those weeks (tuning, not a test): {pick.alarms_mday:.2f} alerts / machine / day, new clusters warned "
           f"before the 1st reject {pick.new_pre:.0f} %, caught {pick.new_det:.0f} %, extra rejects {pick.excess:+.0f} "
           f"({time.time() - t0:.0f}s)", flush=True)
     path = os.path.join(load.OUT, f"model_pair_final_s{seed}.joblib")
     joblib.dump({"kind": "pair", "feats": xt.FEATS_ALL, "model": model.model, "cusum": th_c, "trees": th_r,
-                 "persist": PERSIST, "step_down": dt.STEP_DOWN, "budget": TOTAL, "budgets": {"cusum": bc, "trees": br},
+                 "persist": PERSIST, "step_down": dt.STEP_DOWN, "clear": dt.CLEAR, "warn_share": WARN_SHARE, "budget": TOTAL, "budgets": {"cusum": bc, "trees": br},
                  "trained_on": f"final_s{seed}", "fit_rows": n, "fit_positives": npos, "fit_to": str(t_split),
                  "tuned_on": f"{t_split:%Y-%m-%d} .. {meta.testtime.max():%Y-%m-%d}"}, path)
 

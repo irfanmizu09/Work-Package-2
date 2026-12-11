@@ -23,7 +23,6 @@ Serial numbers stay in memory: they are shown on screen by the app and never wri
 """
 from collections import deque
 import glob
-import inspect
 import json
 import os
 
@@ -104,7 +103,7 @@ def package(art):
             "failure types": (list(rk_.TYPES), art["mix"]["types"]),
             "mix windows": ((rk_.W_LONG, rk_.W_SHORT), (art["mix"]["w_long"], art["mix"]["w_short"])),
             "risk band": (rk_.BAND, art["risk"]["band"]),
-            "clear rule": (inspect.signature(dt.PairTracker).parameters["clear_n"].default, art["clear_n"]),
+            "clear rule": (list(dt.CLEAR), [art.get("clear_f", 0.8), art["clear_n"]]),
             "alarm step-down": (list(dt.STEP_DOWN) if dt.STEP_DOWN else None, art.get("step_down"))}
     bad = [k for k, (code, pkg) in want.items() if code != pkg]
     if bad:

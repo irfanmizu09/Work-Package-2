@@ -48,7 +48,7 @@ def info(model):
     print(f"  trees   {s['trees_model']['trees']} trees x <= {s['trees_model']['max_leaf_nodes']} leaves on "
           f"{s['trees_model']['inputs']} features; warning {s['trees']['warn']:.3g}, alarm {s['trees']['alarm']:.3g}")
     sd = s.get("step_down")
-    print(f"  alarm after {s['persist']} readings in a row, clears after {s['clear_n']} quiet readings; "
+    print(f"  alarm after {s['persist']} readings in a row, clears after {s['clear_n']} readings under {s.get('clear_f', 0.8):g} x the warning line; "
           f"about {s['budget']} alerts / machine / day")
     print(f"  alarm steps down to a warning after {sd[1]} readings under {sd[0]:g} x the alarm line" if sd else
           "  alarm stays until the stream is quiet (no step-down)")

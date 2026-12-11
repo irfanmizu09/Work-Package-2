@@ -26,6 +26,10 @@ KEY = ["equipmentid", "deviceid", "fixture", "signal"]
 # None = alarm latched until the stream is quiet (the rule up to wp2_drift_v1). Trackers read this when built.
 # (0.5, 30) chosen on the tune slice with thresholds re-tuned for it (stepdown.py, docs/MODEL_CARD.md).
 STEP_DOWN = (0.5, 30)
+# Clear rule: (fraction of the warning line, readings). An open warning / alarm clears after that many readings in
+# a row under fraction x warning line. Up to wp2_drift_v4: (0.8, 60); a warning line that low hardly ever let go.
+# (1.0, 30) chosen with the warning lines set by time in warning (warnclear.py, final.py). Trackers read it when built.
+CLEAR = (1.0, 30)
 _DEF = object()
 
 
@@ -76,11 +80,12 @@ class Trained:
 
 class AlarmTracker:
     """Per key: ok -> warning -> alarm. Raise after `persist` consecutive scores over the threshold;
-    clear after `clear_n` consecutive scores under 80 % of the warning threshold. step_down (f, n): an alarm
+    clear after `clear_n` consecutive scores under CLEAR[0] x the warning threshold (CLEAR). step_down (f, n): an alarm
     steps down to a warning after n consecutive scores under f x alarm threshold (None: alarm latched)."""
 
-    def __init__(self, warn, alarm, persist=3, clear_n=60, step_down=_DEF):
-        self.warn, self.alarm, self.persist, self.clear_n = warn, alarm, persist, clear_n
+    def __init__(self, warn, alarm, persist=3, clear_n=_DEF, step_down=_DEF):
+        self.warn, self.alarm, self.persist = warn, alarm, persist
+        self.clear_f, self.clear_n = CLEAR[0], CLEAR[1] if clear_n is _DEF else clear_n
         self.step_down = STEP_DOWN if step_down is _DEF else step_down
         self.st = {}
 
@@ -96,7 +101,7 @@ class AlarmTracker:
         wa = self.warn is not None and score >= self.warn
         s["hi"] = s["hi"] + 1 if hi else 0
         s["wa"] = s["wa"] + 1 if (wa or hi) else 0
-        low_thr = (self.warn if self.warn is not None else self.alarm) * 0.8
+        low_thr = (self.warn if self.warn is not None else self.alarm) * self.clear_f
         s["lo"] = s["lo"] + 1 if score < low_thr else 0
         sd = self.step_down
         s["dn"] = s["dn"] + 1 if sd is not None and score < sd[0] * self.alarm else 0
@@ -137,7 +142,7 @@ class PairTracker:
     update returns (previous, new) when that combined level changes."""
     RANK = {"ok": 0, "warning": 1, "alarm": 2}
 
-    def __init__(self, det, persist=3, clear_n=60, step_down=_DEF):
+    def __init__(self, det, persist=3, clear_n=_DEF, step_down=_DEF):
         self.det = det
         self.tr = [AlarmTracker(c.thresholds.get("warn"), c.thresholds["alarm"], persist, clear_n, step_down)
                    for c in det.channels]
@@ -164,7 +169,7 @@ class PairTracker:
         return None if new == prev else (prev, new)
 
 
-def alarm_events(meta, scores, thresholds, persist=3, clear_n=60, resets=None, reset_times=None, step_down=_DEF):
+def alarm_events(meta, scores, thresholds, persist=3, clear_n=_DEF, resets=None, reset_times=None, step_down=_DEF):
     """Run the tracker over meta (time order). Returns level changes and each row's level.
     resets: bool per row (features.replay meta.recal) - the stream was recalibrated just before this row:
     an open warning / alarm closes (event to "ok", reason "recalibrated") and the tracker restarts.
@@ -237,7 +242,7 @@ def _segment(key, idx, s, t, warn, alarm, low, persist, clear_n, ev, tag, step_d
     return level
 
 
-def alarm_events_fast(meta, scores, thresholds, persist=3, clear_n=60, groups=None, resets=None,
+def alarm_events_fast(meta, scores, thresholds, persist=3, clear_n=_DEF, groups=None, resets=None,
                       reset_times=None, step_down=_DEF):
     """Same events as alarm_events, but jumps from event to event with run lengths instead of
     stepping through every row (tuning runs the tracker hundreds of times). resets / reset_times as in
@@ -247,7 +252,8 @@ def alarm_events_fast(meta, scores, thresholds, persist=3, clear_n=60, groups=No
     groups = groups if groups is not None else key_groups(meta)
     t = meta.testtime.to_numpy()
     rt = t if reset_times is None else np.asarray(reset_times, dtype=t.dtype)
-    low = (warn if warn is not None else alarm) * 0.8
+    clear_n = CLEAR[1] if clear_n is _DEF else clear_n
+    low = (warn if warn is not None else alarm) * CLEAR[0]
     tag = () if resets is None else ("",)
     ev = []
     for key, idx in groups:

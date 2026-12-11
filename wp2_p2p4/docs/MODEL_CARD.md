@@ -72,6 +72,30 @@ trees 0.380 (from 0.358); warning lines unchanged. Test slice, seed 0, scored on
 Catching is the same within the ranges (one or two clusters either way); alarms let go about 4x sooner. The
 seed tables below were measured with the latched rule (v1).
 
+## Warnings that mean something — warning lines by time in warning (`warnclear.py`, from v5)
+
+Up to v4 a warning line was priced by the warnings it RAISED (evaluate.tune, 10 x the alarm budget). A warning
+that never clears is raised once, so the tuner drove the lines very low (trees 0.000233 in v3, 0.000997 in v4)
+and warnings stayed open: on the test slice a stream sat in warning 57 % (CUSUM) / 88 % (trees) of the time, and
+on 53 / 82 of the 107 real clusters the warning had been open since before the 24 h ahead of the first reject.
+The fair board scores alarms only, so nothing had checked what warnings add.
+
+warnclear.py keeps v3's alarm lines and changes only the warning side: the warning line is the lowest that keeps
+a stream in warning (or above) at most a share of the readings, and an open warning clears after n readings in a
+row under f x the line. Chosen on tune, test slice scored once (107 real clusters):
+
+| | in warning | stuck open | warned before the alarm (median lead) | false raises / machine / day |
+|---|---|---|---|---|
+| CUSUM, v4 rule (0.8, 60) | 57 % | 53 | 38 (9.6 h) | 7.2 |
+| CUSUM, **10 % / (1.0, 30)** | 11 % | 13 | 43 (12.0 h) | 5.3 |
+| CUSUM, 5 % / (1.0, 30) | 5 % | 1 | 24 (9.0 h) | 1.1 |
+| trees, v4 rule (0.8, 60) | 88 % | 82 | 21 (5.7 h) | 4.8 |
+| trees, **10 % / (1.0, 30)** | 10 % | 24 | 44 (1.1 h) | 2.9 |
+| trees, 5 % / (1.0, 30) | 5 % | 13 | 41 (0.5 h) | 1.3 |
+
+Taken from v5: 10 % and (1.0, 30) (`detectors.CLEAR`, `final.WARN_SHARE`). The 10 % test row was scored after
+the 5 % one had been seen on test. Each channel was scored on its own, not as the pair.
+
 ## Data
 
 | | |
@@ -122,6 +146,7 @@ python risk.py                       # risk curves + error-type test -> out/risk
 python reasons.py                    # normal values for the reasons -> out/reasons_ref.json, + test check
 python final.py                      # the shipped model: fit to Jul 23, tuned on the last 3 weeks
 python export.py --pair out/model_pair_final_s0.joblib --version wp2_drift_v4
+python warnclear.py --test "share 0.1 / clear 1.0,30"   # warning lines and clear rule (table above)
 python stepdown.py --test none 0.5,30   # alarm step-down rules, each re-tuned (table above)
 python verify.py --model out/model_pair_all_s0.joblib   # the same check for the frozen pair
 python seeds.py --summary            # the table above
@@ -177,7 +202,7 @@ both far better than the plant-wide mix, 1.76), so the alert shows the mix.
 Everything the live engine needs ships as one versioned folder, built by `python export.py`:
 
 ```
-out/wp2_drift_v4/
+out/wp2_drift_v5/
   model.joblib    ~1 MB; plain Python / numpy / scikit-learn objects only (loads without this repo's code):
                   CUSUM lines, the 250 real-reject trees (25 inputs) and their lines, the extra inputs' settings,
                   alarm / clear rules, risk curves and
@@ -195,7 +220,8 @@ python scorer.py verify [--machines ""]              # sha256 check + live == of
 
 The engine that runs it is `live.Live` with features.py, extras.py, load.prepare, detectors, risk.py and
 reasons.py; it refuses a package built with other feature, extra-input, reason, failure-mix, risk-band, clear or
-step-down rules than the code (so v1, latched, no longer loads with this code; rebuild it with `STEP_DOWN = None` to use it).
+step-down rules than the code (so v1, latched, no longer loads with this code; rebuild it with `STEP_DOWN = None` to use it;
+v1–v4 were built with the clear rule (0.8, 60): rebuild with `CLEAR = (0.8, 60)` to load them).
 
 Order for the release: finish model changes -> retrain (freeze.py, risk.py, reasons.py; for the shipped model
 refit on all data, as WP1 does with its model B) -> `python export.py --version wp2_drift_vN` -> `scorer.py
@@ -213,6 +239,15 @@ reject rate fell). Chosen there: CUSUM at 0.5 + trees at 1.0 (CUSUM warning 1.80
 1.59 alerts / machine / day, 49 % of new clusters warned before the 1st reject. No weeks are left to test on, so
 how good it is rests on v3's test; re-test on a newer export. `scorer.py verify` on all machines: all 6 checks pass. On all machines of the test slice
 `scorer.py verify` passes all 6 checks.
+
+**v5** (`final.py` with `WARN_SHARE = 0.10`, `detectors.CLEAR = (1.0, 30)`): v4's data, trees and recipe; each
+channel's warning line is then set on the same tuning weeks so a stream is in warning at most 10 % of the time,
+and open alerts clear after 30 readings under the warning line. Warning lines: CUSUM 2.41 (9.3 % of readings in
+warning, open median 41 readings), trees 0.0764 (9.1 %, 70). The budget pair is chosen on alarms as before, but
+under the new clear rule the alarm events shift slightly and the choice moved from CUSUM 0.5 + trees 1.0 to
+**CUSUM 0.1 + trees 2.0** (CUSUM alarm 28.2, trees alarm 0.117): the trees carry most alarms, the CUSUM alarms
+rarely. On the tuning weeks (**not a test**): 1.90 alerts / machine / day, 64 % of new clusters warned before the
+1st reject. `scorer.py verify` on all machines of the test slice: all 6 checks pass.
 
 ## Limits — read before relying on it
 
